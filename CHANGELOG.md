@@ -3,6 +3,17 @@
 All notable changes to `mcp-ship-check` are recorded here. This project aims to
 follow semantic versioning.
 
+## [0.9.6] - 2026-11-28
+### Added
+- `transport` family, Python: the two browser-reachability rules the JS/TS side
+  already had. (1) `TransportSecuritySettings(enable_dns_rebinding_protection=False)`
+  on an MCP HTTP server — a page on any site the user visits can reach the server
+  through DNS rebinding. (2) `CORSMiddleware` with `allow_origins=["*"]` (or an
+  `allow_origin_regex` of `.*`) — any website can call the server and read its
+  replies. Both are gated to Python files that stand up an MCP HTTP transport, and
+  both drop to a hardening note / no finding when the file authenticates every
+  request. Protection set to `True` is reported as ok.
+
 ## [0.9.5] - 2026-11-25
 ### Added
 - `authz` family (follow-on to v0.9.4): (4) an OAuth **scope literal set to a
