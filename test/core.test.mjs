@@ -397,6 +397,22 @@ test('sinks transport: wildcard CORS on an MCP server with no auth in the file w
   assert.equal(warns.length, 1, JSON.stringify(warns));
   assert.match(warns[0].message, /app\.ts:5 — CORS allows every origin/);
 });
+// ---- v2.8: Python browser-reachability (DNS-rebinding protection off, open CORS) ----
+test('sinks transport (python): DNS-rebinding protection switched off and wildcard CORS are flagged without auth', async () => {
+  const warns = await transportWarns('py-browser-open');
+  assert.equal(warns.length, 2, JSON.stringify(warns));
+  assert.ok(warns.some(w => /rebind_off\.py:4 — DNS-rebinding protection is switched off/.test(w.message)), 'rebinding off flagged at the settings call');
+  assert.ok(warns.some(w => /cors_open\.py:7 — CORS allows every origin/.test(w.message)), 'CORSMiddleware allow_origins=["*"] flagged');
+});
+test('sinks transport (python): protection on, listed origins, authenticated files and non-MCP apps do not flag', async () => {
+  const o = await sinks(fixture('sinks-transport/py-browser-guarded'), { strict: true });
+  const t = o.report.results.filter(r => r.id.startsWith('transport'));
+  assert.deepEqual(t.filter(r => r.level !== 'ok'), [], JSON.stringify(t));
+  assert.ok(t.some(r => /rebind_on\.py:5 — TransportSecuritySettings with enable_dns_rebinding_protection=True/.test(r.message)), 'protection on is recognised; the commented-out False is ignored');
+  assert.ok(t.some(r => /authed\.py:7 — DNS-rebinding protection is switched off.*authenticates requests/.test(r.message)), 'off + auth is a hardening note');
+  assert.ok(!t.some(r => /dashboard\.py/.test(r.message)), 'a non-MCP web app is not gated in');
+  assert.ok(!t.some(r => /cors_listed\.py.*CORS/.test(r.message)), 'listed origins do not flag');
+});
 test('sinks transport: wildcard CORS is not flagged when the file authenticates callers', async () => {
   assert.deepEqual(await transportWarns('cors-authed'), []);
 });

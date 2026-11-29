@@ -944,6 +944,35 @@ function scanFile(code: string, py: boolean, rel: string, strict: boolean, sdkHo
       else if (loopHost.test(opts))
         add('transport', 'ok', idx, 'MCP HTTP server bound to a loopback host');
     }
+    // v2.8: the two browser-reachability rules the JS side already has, for Python.
+    // A Python MCP HTTP server is reachable from a web page the user visits when
+    // (a) the SDK's DNS-rebinding protection is switched off, or (b) CORS lets
+    // every origin read its replies. Either is a hardening note, not risky, when
+    // the file authenticates every request (the page holds no credential).
+    const PY_AUTH = /\bheaders\s*\.\s*get\s*\(\s*['"](?:authorization|x-api-key)['"]|\b(?:HTTPBearer|OAuth2PasswordBearer|APIKeyHeader|AuthSettings|BearerAuthBackend)\s*\(|\btoken_verifier\s*=|\bstatus_code\s*=\s*401\b|\bHTTP_401_UNAUTHORIZED\b/i;
+    const pyAuthed = authenticates(code) || (PY_AUTH.test(code) && !OPTIONAL_AUTH.test(code));
+    // (a) TransportSecuritySettings(enable_dns_rebinding_protection=False)
+    for (const m of code.matchAll(/\bTransportSecuritySettings\s*\(/g)) {
+      const idx = m.index ?? 0; if (inStr(idx)) continue;
+      const opts = callArg(code, code.indexOf('(', idx));
+      if (/\benable_dns_rebinding_protection\s*=\s*True\b/.test(opts))
+        add('transport', 'ok', idx, 'TransportSecuritySettings with enable_dns_rebinding_protection=True');
+      else if (/\benable_dns_rebinding_protection\s*=\s*False\b/.test(opts)) {
+        if (pyAuthed) add('transport', 'ok', idx, 'DNS-rebinding protection is switched off (enable_dns_rebinding_protection=False), but this file authenticates requests — rebinding dead-ends at auth; switch it back on as defence in depth, and confirm every route is behind that auth');
+        else add('transport', risky, idx, 'DNS-rebinding protection is switched off (enable_dns_rebinding_protection=False) on an MCP HTTP server with no authentication in this file — a page on any site the user visits can reach this server via DNS rebinding and call its tools; set it to True with allowed_hosts/allowed_origins');
+      }
+    }
+    // (b) CORSMiddleware open to every origin, in a file that applies no authentication.
+    for (const m of code.matchAll(/\bCORSMiddleware\b/g)) {
+      const idx = m.index ?? 0; if (inStr(idx)) continue;
+      // add_middleware(CORSMiddleware, ...) or Middleware(CORSMiddleware, ...): read the enclosing call.
+      const open = code.lastIndexOf('(', idx);
+      if (open < 0 || idx - open > 40) continue;
+      const opts = callArg(code, open);
+      if (!/\ballow_origins\s*=\s*(?:\[\s*['"]\*['"]\s*\]|\(\s*['"]\*['"]\s*,?\s*\)|['"]\*['"])|\ballow_origin_regex\s*=\s*r?['"]\^?\.\*\$?['"]/.test(opts)) continue;
+      if (pyAuthed) continue;
+      add('transport', risky, idx, `CORS allows every origin on an MCP HTTP server and this file ${OPTIONAL_AUTH.test(code) ? 'only authenticates when a credential is configured' : 'applies no authentication'} — any website the user visits can call the server and read its replies; list the allowed origins or require a credential`);
+    }
   }
 
   // ---- authz / credential hygiene (token-abuse threat: ARTEX, CI-token theft) ----
