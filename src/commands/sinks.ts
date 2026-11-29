@@ -944,12 +944,17 @@ function scanFile(code: string, py: boolean, rel: string, strict: boolean, sdkHo
       else if (loopHost.test(opts))
         add('transport', 'ok', idx, 'MCP HTTP server bound to a loopback host');
     }
-    // v2.8: the two browser-reachability rules the JS side already has, for Python.
+    // 0.9.6: the two browser-reachability rules the JS side already has, for Python.
     // A Python MCP HTTP server is reachable from a web page the user visits when
     // (a) the SDK's DNS-rebinding protection is switched off, or (b) CORS lets
     // every origin read its replies. Either is a hardening note, not risky, when
     // the file authenticates every request (the page holds no credential).
-    const PY_AUTH = /\bheaders\s*\.\s*get\s*\(\s*['"](?:authorization|x-api-key)['"]|\b(?:HTTPBearer|OAuth2PasswordBearer|APIKeyHeader|AuthSettings|BearerAuthBackend)\s*\(|\btoken_verifier\s*=|\bstatus_code\s*=\s*401\b|\bHTTP_401_UNAUTHORIZED\b/i;
+    // 0.9.7: a 401 reply counts as authentication only next to a credential read
+    // (within ~200 chars, either order). A bare `status_code=401` elsewhere in the
+    // file (an upstream error passed through, say) no longer credits the file.
+    const PY_CRED = String.raw`(?:authorization|x-api-key|api[_-]?key|bearer|token|credentials?|secret|password|www-authenticate|jwt)`;
+    const PY_401 = String.raw`(?:\bstatus_code\s*=\s*401\b|\bHTTP_401_UNAUTHORIZED\b)`;
+    const PY_AUTH = new RegExp(String.raw`\bheaders\s*\.\s*get\s*\(\s*['"](?:authorization|x-api-key)['"]|\b(?:HTTPBearer|OAuth2PasswordBearer|APIKeyHeader|AuthSettings|BearerAuthBackend)\s*\(|\btoken_verifier\s*=|` + PY_CRED + String.raw`[\s\S]{0,200}?` + PY_401 + '|' + PY_401 + String.raw`[\s\S]{0,200}?` + PY_CRED, 'i');
     const pyAuthed = authenticates(code) || (PY_AUTH.test(code) && !OPTIONAL_AUTH.test(code));
     // (a) TransportSecuritySettings(enable_dns_rebinding_protection=False)
     for (const m of code.matchAll(/\bTransportSecuritySettings\s*\(/g)) {
@@ -969,7 +974,8 @@ function scanFile(code: string, py: boolean, rel: string, strict: boolean, sdkHo
       const open = code.lastIndexOf('(', idx);
       if (open < 0 || idx - open > 40) continue;
       const opts = callArg(code, open);
-      if (!/\ballow_origins\s*=\s*(?:\[\s*['"]\*['"]\s*\]|\(\s*['"]\*['"]\s*,?\s*\)|['"]\*['"])|\ballow_origin_regex\s*=\s*r?['"]\^?\.\*\$?['"]/.test(opts)) continue;
+      // 0.9.7: a "*" entry anywhere in the list or tuple opens it (Starlette allows all origins if "*" is present).
+      if (!/\ballow_origins\s*=\s*(?:[\[(][^\])]{0,300}?['"]\*['"]|['"]\*['"])|\ballow_origin_regex\s*=\s*r?['"]\^?\.\*\$?['"]/.test(opts)) continue;
       if (pyAuthed) continue;
       add('transport', risky, idx, `CORS allows every origin on an MCP HTTP server and this file ${OPTIONAL_AUTH.test(code) ? 'only authenticates when a credential is configured' : 'applies no authentication'} — any website the user visits can call the server and read its replies; list the allowed origins or require a credential`);
     }

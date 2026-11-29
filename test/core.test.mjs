@@ -397,12 +397,15 @@ test('sinks transport: wildcard CORS on an MCP server with no auth in the file w
   assert.equal(warns.length, 1, JSON.stringify(warns));
   assert.match(warns[0].message, /app\.ts:5 — CORS allows every origin/);
 });
-// ---- v2.8: Python browser-reachability (DNS-rebinding protection off, open CORS) ----
+// ---- 0.9.6: Python browser-reachability (DNS-rebinding protection off, open CORS) ----
 test('sinks transport (python): DNS-rebinding protection switched off and wildcard CORS are flagged without auth', async () => {
   const warns = await transportWarns('py-browser-open');
-  assert.equal(warns.length, 2, JSON.stringify(warns));
+  assert.equal(warns.length, 4, JSON.stringify(warns));
   assert.ok(warns.some(w => /rebind_off\.py:4 — DNS-rebinding protection is switched off/.test(w.message)), 'rebinding off flagged at the settings call');
   assert.ok(warns.some(w => /cors_open\.py:7 — CORS allows every origin/.test(w.message)), 'CORSMiddleware allow_origins=["*"] flagged');
+  // 0.9.7
+  assert.ok(warns.some(w => /cors_multi\.py:8 — CORS allows every origin/.test(w.message)), 'a "*" entry in a longer allow_origins list is flagged');
+  assert.ok(warns.some(w => /lone_401\.py:8 — CORS allows every origin/.test(w.message)), 'a 401 with no credential check nearby does not count as authentication');
 });
 test('sinks transport (python): protection on, listed origins, authenticated files and non-MCP apps do not flag', async () => {
   const o = await sinks(fixture('sinks-transport/py-browser-guarded'), { strict: true });
@@ -412,6 +415,7 @@ test('sinks transport (python): protection on, listed origins, authenticated fil
   assert.ok(t.some(r => /authed\.py:7 — DNS-rebinding protection is switched off.*authenticates requests/.test(r.message)), 'off + auth is a hardening note');
   assert.ok(!t.some(r => /dashboard\.py/.test(r.message)), 'a non-MCP web app is not gated in');
   assert.ok(!t.some(r => /cors_listed\.py.*CORS/.test(r.message)), 'listed origins do not flag');
+  assert.ok(!t.some(r => /authed_401\.py.*CORS/.test(r.message)), 'a 401 next to a credential comparison still counts as authentication (0.9.7)');
 });
 test('sinks transport: wildcard CORS is not flagged when the file authenticates callers', async () => {
   assert.deepEqual(await transportWarns('cors-authed'), []);

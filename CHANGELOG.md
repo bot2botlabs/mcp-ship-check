@@ -3,6 +3,21 @@
 All notable changes to `mcp-ship-check` are recorded here. This project aims to
 follow semantic versioning.
 
+## [0.9.7] - 2026-11-28
+### Fixed
+- `transport` family, Python (review of the 0.9.6 rules; no change to JS/TS):
+  - A `"*"` entry anywhere in an `allow_origins` list or tuple now counts as open
+    CORS (`["https://app.example.com", "*"]`). Before, only a list that was exactly
+    `["*"]` matched.
+  - A 401 reply counts as authentication only within ~200 characters of a
+    credential read (`authorization`, `x-api-key`, `api_key`, `token`, `bearer`,
+    `secret`, …). A bare `status_code=401` elsewhere in the file, such as an
+    upstream error passed through, no longer silences an open-CORS finding.
+  - Source comment mislabelled the 0.9.6 rules "v2.8", which already names the
+    0.6.0 rule set; corrected.
+- Measured before and after on 759 cloned servers: 6,608 findings both times, no
+  finding added or removed.
+
 ## [0.9.6] - 2026-11-28
 ### Added
 - `transport` family, Python: the two browser-reachability rules the JS/TS side
