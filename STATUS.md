@@ -1,0 +1,23 @@
+# Status: mcp-ship-check
+
+Last updated: 2026-11-28. Update this file in the same pull request as any change.
+
+## Live now
+- **`main` is 0.9.7.** 125 tests pass. `dist/` is committed and matches a build of the source.
+- **npm:** 0.9.6 and 0.9.7 are on `main` and not yet published.
+- **Languages read:** JavaScript, TypeScript and Python.
+- **Rule families:** `exec`, `fs`, `upload`, `ssrf`, `code`, `transport`, `readonly`, `authz`. See `README.md` and `CHANGELOG.md`.
+
+## Open
+- **Publish 0.9.7 to npm:** waiting on the maintainer.
+- **Other languages (Go, Rust, C#, Java/Kotlin):** not read. A Go pilot of two transport rules was measured outside this repo and was not accurate enough to ship. No Go code is here. Decision pending.
+- **Backlog, not started:** auth that is only on when configured; more deserialization shapes; skills pushed by a server.
+
+## Recently landed
+- 2026-11-28 · 0.9.7 · Python transport rules tightened (any `"*"` in `allow_origins`; a 401 counts as auth only next to a credential check). No finding changed on 759 cloned servers · PR #11
+- 2026-11-28 · 0.9.6 · Python transport rules: DNS-rebinding protection switched off, CORS open to every origin · PR #10
+- 2026-11-26 · Recall tests for two published MCP CVE shapes; no scanner change
+- 2026-11-25 · 0.9.3 to 0.9.5 · Host/Origin check must gate the response; `authz` family
+
+## How changes are made
+One branch and one pull request per week. Measure a rule change on the calibration set before and after, and report how many findings changed. Version bump, `CHANGELOG.md`, `README.md` and a rebuilt `dist/` go in the same pull request.
