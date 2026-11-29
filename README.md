@@ -10,7 +10,7 @@
 
 ## Install and Run
 
-`mcp-ship-check` is not published to npm yet. You can run it directly using `npx` via GitHub:
+`mcp-ship-check` is installed from GitHub; it is not on npm by choice. Run it directly using `npx` via GitHub:
 
 ```bash
 npx github:bot2botlabs/mcp-ship-check files .

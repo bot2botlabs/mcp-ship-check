@@ -8,4 +8,5 @@
 ## Rules
 - Work on a branch and open a pull request. No new GitHub Actions jobs.
 - Build: `tsc -p .`. Test: `node --test test/core.test.mjs`. Commit the rebuilt `dist/`.
+- Releases: installed from GitHub; not on npm by choice. Merging to `main` is the release. Do not run `npm publish`.
 - This repo is public. Do not name private repos, findings in other people's code, or unreleased disclosures here.

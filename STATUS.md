@@ -4,12 +4,11 @@ Last updated: 2026-11-28. Update this file in the same pull request as any chang
 
 ## Live now
 - **`main` is 0.9.7.** 125 tests pass. `dist/` is committed and matches a build of the source.
-- **npm:** 0.9.6 and 0.9.7 are on `main` and not yet published.
+- **Release:** installed from GitHub; not on npm by choice. Merging to `main` is the release (`npx github:bot2botlabs/mcp-ship-check`, and the GitHub Action at `@main`).
 - **Languages read:** JavaScript, TypeScript and Python.
 - **Rule families:** `exec`, `fs`, `upload`, `ssrf`, `code`, `transport`, `readonly`, `authz`. See `README.md` and `CHANGELOG.md`.
 
 ## Open
-- **Publish 0.9.7 to npm:** waiting on the maintainer.
 - **Other languages (Go, Rust, C#, Java/Kotlin):** not read. A Go pilot of two transport rules was measured outside this repo and was not accurate enough to ship. No Go code is here. Decision pending.
 - **Backlog, not started:** auth that is only on when configured; more deserialization shapes; skills pushed by a server.
 
@@ -18,6 +17,9 @@ Last updated: 2026-11-28. Update this file in the same pull request as any chang
 - 2026-11-28 · 0.9.6 · Python transport rules: DNS-rebinding protection switched off, CORS open to every origin · PR #10
 - 2026-11-26 · Recall tests for two published MCP CVE shapes; no scanner change
 - 2026-11-25 · 0.9.3 to 0.9.5 · Host/Origin check must gate the response; `authz` family
+
+## Options, not planned
+- **Publish to npm.** It would give a shorter `npx mcp-ship-check` and download counts. It needs an npm account to own the name and a publish step after every release, or the two copies drift. Decided 2026-11-28: skip for now. Do not publish, and do not treat "not on npm" as pending work.
 
 ## How changes are made
 One branch and one pull request per week. Measure a rule change on the calibration set before and after, and report how many findings changed. Version bump, `CHANGELOG.md`, `README.md` and a rebuilt `dist/` go in the same pull request.
