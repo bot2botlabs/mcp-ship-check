@@ -543,6 +543,22 @@ test('sinks transport: a host/origin read that only selects a URL does NOT credi
   // host tested then rejected (403) IS credited -> ok
   const rej = await sinks(fixture('sinks-transport/gate-reject'), { strict: false });
   assert.ok(rej.report.results.some(r => r.id === 'transport' && r.level === 'ok' && /manual Host\/Origin check/.test(r.message)), 'host checked + 403 must be credited: ' + JSON.stringify(rej.report.results));
+  // 0.9.8: that credit is for DNS rebinding only. The allowlist here is loopback names and the bind is every interface.
+  assert.ok(rej.report.results.some(r => r.id === 'transport' && r.level === 'warn' && /server\.ts:9/.test(r.message) && /only accepts loopback names/.test(r.message)), 'loopback-only Host allowlist must not excuse a 0.0.0.0 bind: ' + JSON.stringify(rej.report.results));
+});
+
+// ---- 0.9.8: a "localhost" Host/Origin check is not proof the caller is local ----
+test('sinks transport: a loopback-only Host check does not excuse an all-interfaces bind; a configured allowlist or authentication still does', async () => {
+  const t = async (fx) => (await sinks(fixture(fx), { strict: false })).report.results.filter(r => r.id === 'transport');
+  const js = await t('sinks-recall/host-header-locality-js');
+  assert.ok(js.some(r => r.level === 'warn' && /server\.ts:17/.test(r.message) && /a remote machine can send "Host: localhost"/.test(r.message)), JSON.stringify(js));
+  assert.ok(js.some(r => r.level === 'ok' && /server\.ts:8/.test(r.message)), 'the check still counts against browser DNS rebinding');
+  const py = await t('sinks-recall/host-header-locality-py');
+  assert.ok(py.some(r => r.level === 'warn' && /server\.py:20/.test(r.message) && /0\.0\.0\.0/.test(r.message)), 'the Python shape was already flagged; keep it that way: ' + JSON.stringify(py));
+  const hosted = await t('sinks-transport/gate-configured');
+  assert.deepEqual(hosted.filter(r => r.level !== 'ok'), [], 'an operator-configured Host allowlist keeps its credit: ' + JSON.stringify(hosted));
+  const authed = await t('sinks-transport/dns-authed');
+  assert.deepEqual(authed.filter(r => r.level !== 'ok'), [], JSON.stringify(authed));
 });
 
 test('sinks authz: token-no-expiry, prefix-matched redirect, and wildcard origin/redirect list are flagged; expiry and exact allowlist are not', async () => {

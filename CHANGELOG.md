@@ -3,6 +3,22 @@
 All notable changes to `mcp-ship-check` are recorded here. This project aims to
 follow semantic versioning.
 
+## [0.9.8] - 2026-11-30
+### Fixed
+- `transport` family, JS/TS: a Host or Origin check that only accepts loopback names
+  (`localhost`, `127.0.0.1`) no longer excuses a listener on every interface. Those
+  headers are set by the caller, so a remote machine can send `Host: localhost` and
+  pass. The check still earns its credit against browser DNS rebinding. An
+  operator-configured allowlist, or authentication, keeps the earlier behaviour.
+  Recognised forms: a comparison with a loopback literal, an inline list, a named
+  list made only of loopback names, and `allowedHosts` / `allowedOrigins` set to them.
+- Recall fixtures for this class in TypeScript and Python (the Python shape was
+  already flagged through its `0.0.0.0` bind).
+- Measured before and after on 759 cloned servers: 6,608 findings both times, none
+  added or removed. Four servers there bind every interface and are credited for a
+  Host check; each was read by hand and none is this class (all authenticate or use
+  a configured allowlist).
+
 ## [0.9.7] - 2026-11-28
 ### Fixed
 - `transport` family, Python (review of the 0.9.6 rules; no change to JS/TS):

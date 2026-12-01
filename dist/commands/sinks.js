@@ -1146,6 +1146,31 @@ function scanFile(code, py, rel, strict, sdkHostGuard = false, projectMcpHttp = 
     const manualHostCheckInFile = HOST_ORIGIN_GATE.test(code) || HOST_ORIGIN_DENY.test(code);
     const inFileGuard = manualHostCheckInFile || SDK_HOST_GUARD.test(code);
     const manualHostCheck = inFileGuard || sdkHostGuard;
+    // 0.9.8: a Host/Origin check that only accepts loopback names ("localhost", "127.0.0.1")
+    // is a browser DNS-rebinding defence. It is not proof the caller is local: the header is
+    // set by the caller, so on an all-interfaces bind a remote machine sends "Host: localhost"
+    // and passes (class reported against a Python MCP server, 2026-11). Such a check keeps
+    // its credit against rebinding but no longer excuses an all-interfaces bind.
+    const LOOPBACK_NAME = String.raw `['"\`](?:https?:\/\/)?(?:localhost|127\.0\.0\.1|\[?::1\]?)(?::\d+)?['"\`]`;
+    const LOOPBACK_HOST_TRUST = new RegExp(String.raw `\b(?:host(?:name)?|origin)\b[^;\n]{0,80}?(?:[!=]==?|\.(?:startsWith|endsWith|includes)\s*\()\s*` + LOOPBACK_NAME
+        + '|' + LOOPBACK_NAME + String.raw `[^\]\n]{0,80}\]\s*\.includes\s*\(\s*[\w.$?]*\b(?:host(?:name)?|origin)\b`
+        + '|' + String.raw `\ballowed(?:Hosts|Origins)\b\s*[:=]\s*\[[^\]]{0,200}?` + LOOPBACK_NAME, 'i');
+    // The same check written with a named list: const ALLOWED = ['localhost:3000', ...];
+    // ALLOWED.includes(req.headers.host). Only lists made of loopback names count.
+    const loopbackListCheck = (() => {
+        const decl = new RegExp(String.raw `\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:new\s+Set\s*\(\s*)?\[([^\]]{0,300})\]`, 'g');
+        const name = new RegExp('^' + LOOPBACK_NAME + '$', 'i');
+        for (const d of code.matchAll(decl)) {
+            const items = d[2].split(',').map(x => x.trim()).filter(Boolean);
+            if (!items.length || !items.every(x => name.test(x)))
+                continue;
+            if (new RegExp(String.raw `\b` + d[1].replace(/\$/g, '\\$') + String.raw `\s*\.\s*(?:includes|has)\s*\([^)]{0,80}\b(?:host(?:name)?|origin)\b`, 'i').test(code))
+                return true;
+        }
+        return false;
+    })();
+    const hostTrustIsLoopbackOnly = inFileGuard && (LOOPBACK_HOST_TRUST.test(code) || loopbackListCheck) && !authenticates(code);
+    const spoofableNote = 'the Host/Origin check only accepts loopback names, and those headers are set by the caller: a remote machine can send "Host: localhost" and pass. The check stops browser DNS rebinding, not a direct remote caller. Bind 127.0.0.1, or authenticate';
     const guardNote = inFileGuard ? 'the file performs a manual Host/Origin check' : 'the project mounts the MCP SDK Host-validation middleware (confirm it covers this route)';
     // A serverless function (Vercel/Netlify/Workers/Next route handler) with no
     // listen() call is a public endpoint by deployment: there is no loopback to
@@ -1257,10 +1282,15 @@ function scanFile(code, py, rel, strict, sdkHostGuard = false, projectMcpHttp = 
                 const h = quoted[1];
                 if (/^(?:127\.0\.0\.1|localhost|::1|\[::1\])$/.test(h))
                     add('transport', 'ok', idx, `HTTP listener bound to loopback ('${h}')`);
+                else if (/^(?:0\.0\.0\.0|::|\[::\]|)$/.test(h) && hostTrustIsLoopbackOnly)
+                    add('transport', risky, idx, `HTTP listener bound to '${h || '0.0.0.0'}' (all interfaces), and ${spoofableNote}`);
                 else if (/^(?:0\.0\.0\.0|::|\[::\]|)$/.test(h))
                     add('transport', manualHostCheck ? 'ok' : risky, idx, manualHostCheck ? `HTTP listener on '${h || '0.0.0.0'}' but ${guardNote}` : `HTTP listener bound to '${h || '0.0.0.0'}' (all interfaces) — exposes MCP tools to the LAN; bind 127.0.0.1/localhost unless remote exposure is intended and authenticated`);
                 else
                     add('transport', 'ok', idx, `HTTP listener bound to a configured host ('${h}')`);
+            }
+            else if (exposed && hostTrustIsLoopbackOnly) {
+                add('transport', risky, idx, `HTTP listener with no bind host (Node defaults to all interfaces), and ${spoofableNote}`);
             }
             else if (exposed) {
                 add('transport', manualHostCheck ? 'ok' : risky, idx, manualHostCheck ? `HTTP listener with no explicit bind host, but ${guardNote}` : 'HTTP listener with no bind host (second arg is a callback or omitted) — Node defaults to 0.0.0.0 (all interfaces), exposing MCP tools to the LAN; pass 127.0.0.1/localhost as the host');
