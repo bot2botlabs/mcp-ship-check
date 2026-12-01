@@ -1,5 +1,5 @@
 import { readdir, readFile } from 'node:fs/promises';
-import { join, relative, extname } from 'node:path';
+import { join, relative, extname, sep, posix } from 'node:path';
 import { message } from '../project.js';
 import { finish, unavailable } from '../report.js';
 // node_modules/build output plus non-runtime trees (scripts, docs, examples,
@@ -80,11 +80,14 @@ export async function sinks(dir = '.', options = {}) {
         // calls is still treated as tool-reachable by the fs rule.
         const toolImports = new Set();
         const stem = (p) => (p.split(/[\\/]/).pop() ?? '').replace(/\.(?:[cm]?[jt]sx?|py)$/, '');
+        // Every readable source, by POSIX-style relative path, for following local imports.
+        const project = new Map();
         for (const f of sources) {
             const raw = await readFile(f.path, 'utf8').catch(() => null);
             if (raw === null || raw.length > MAX_BYTES)
                 continue;
             const code = stripComments(raw, f.py);
+            project.set(posixRel(f.rel), { code, py: f.py, rel: f.rel });
             if (!f.py && SDK_HOST_GUARD.test(code))
                 sdkHostGuard = true;
             if (!f.py && MCP_HTTP_TRANSPORT.test(code))
@@ -105,13 +108,16 @@ export async function sinks(dir = '.', options = {}) {
                         toolImports.add(n.trim());
             }
         }
+        const graph = importGraph(project);
+        const deployText = await collectDeployText(dir);
         for (const f of sources) {
-            const raw = await readFile(f.path, 'utf8').catch(() => null);
-            if (raw === null || raw.length > MAX_BYTES)
+            const entry = project.get(posixRel(f.rel));
+            if (!entry)
                 continue;
             scanned++;
-            const code = stripComments(raw, f.py);
-            for (const h of scanFile(code, f.py, f.rel, strict, sdkHostGuard, projectMcpHttp, toolImports.has(stem(f.rel)))) {
+            const code = entry.code;
+            const ctx = fileContext(posixRel(f.rel), project, graph, deployText);
+            for (const h of scanFile(code, f.py, f.rel, strict, sdkHostGuard, projectMcpHttp, toolImports.has(stem(f.rel)), ctx)) {
                 if (h.level === 'error' || h.level === 'warn')
                     risky++;
                 else if (h.level === 'ok')
@@ -168,6 +174,298 @@ export async function collect(dir) {
     }
     await walk(dir);
     return out;
+}
+// ── cross-file context (unreleased: hosted servers whose auth lives in another module) ──
+// A hosted MCP server often constructs its transport or calls listen() in one file and
+// authenticates in another (`const app = buildApp()` where buildApp mounts the auth
+// middleware, or `app.add_middleware(BearerTokenMiddleware)` imported from ./auth).
+// The per-file rules used to report those as unauthenticated. We follow local imports
+// (depth 1-2) and credit auth only where a guard demonstrably rejects a request that
+// carries no credential (a 401/403 or a raise next to a credential read), or an SDK auth
+// provider/verifier is configured, and that guard is wired in (mounted, decorated,
+// called with the request) on the MCP route, not behind an env flag.
+const posixRel = (rel) => rel.split(sep).join('/');
+const JS_EXTS = ['.ts', '.mts', '.cts', '.js', '.mjs', '.cjs'];
+function resolveImports(key, file, project) {
+    const out = new Set();
+    const dir = posix.dirname(key);
+    const tryAdd = (cands) => { for (const c of cands) {
+        const k = posix.normalize(c);
+        if (project.has(k)) {
+            out.add(k);
+            return;
+        }
+    } };
+    if (!file.py) {
+        for (const m of file.code.matchAll(/(?:\bfrom\s*|\brequire\s*\(\s*|\bimport\s*\(\s*|\bimport\s+)['"`](\.{1,2}\/[^'"`]+)['"`]/g)) {
+            const p = posix.join(dir, m[1]);
+            const bare = p.replace(/\.(?:[cm]?[jt]s)$/, '');
+            tryAdd([p, ...JS_EXTS.map((e) => bare + e), ...JS_EXTS.map((e) => posix.join(p, 'index' + e))]);
+        }
+    }
+    else {
+        const modCands = (base, mod) => { const p = mod ? posix.join(base, ...mod.split('.')) : base; return [p + '.py', posix.join(p, '__init__.py')]; };
+        for (const m of file.code.matchAll(/^[ \t]*from\s+(\.*)([\w.]*)\s+import\s+(?:\(([^)]*)\)|([\w, \t]+))/gm)) {
+            const [, dots, mod] = m;
+            const names = m[3] ?? m[4] ?? '';
+            const bases = dots ? [posix.join(dir, ...Array(Math.max(0, dots.length - 1)).fill('..'))] : [dir, '.', 'src'];
+            for (const base of bases) {
+                if (mod)
+                    tryAdd(modCands(base, mod));
+                for (const n of names.split(',').map((x) => x.trim().split(/\s+/)[0]).filter(Boolean))
+                    tryAdd(modCands(base, mod ? mod + '.' + n : n).slice(0, 1));
+            }
+        }
+        for (const m of file.code.matchAll(/^[ \t]*import\s+([\w.]+)/gm))
+            for (const base of [dir, '.', 'src'])
+                tryAdd(modCands(base, m[1]));
+    }
+    out.delete(key);
+    return [...out];
+}
+export function importGraph(project) {
+    const g = new Map();
+    for (const [k, f] of project)
+        g.set(k, resolveImports(k, f, project));
+    return g;
+}
+// Deployment files that may start an ASGI server for a Python app (uvicorn pkg.server:app).
+async function collectDeployText(dir) {
+    const parts = [];
+    let files = 0;
+    const skip = new Set(['node_modules', '.git', 'dist', 'build', 'vendor', '__pycache__', '.venv', 'venv']);
+    async function walk(d, depth) {
+        if (depth > 4 || files > 200)
+            return;
+        let entries;
+        try {
+            entries = await readdir(d, { withFileTypes: true });
+        }
+        catch {
+            return;
+        }
+        for (const e of entries) {
+            const full = join(d, e.name);
+            if (e.isDirectory()) {
+                if (!skip.has(e.name))
+                    await walk(full, depth + 1);
+                continue;
+            }
+            if (!e.isFile() || !/^(?:Dockerfile.*|Containerfile|Procfile|Makefile|.*\.(?:toml|ya?ml|sh|ini|cfg|json))$/i.test(e.name))
+                continue;
+            const t = await readFile(full, 'utf8').catch(() => '');
+            if (t.length < MAX_BYTES) {
+                parts.push(t);
+                files++;
+            }
+        }
+    }
+    await walk(dir, 0);
+    return parts.join('\n');
+}
+// Evidence that a module rejects a request with no credential. JS: a credential read
+// (Authorization / x-api-key header, a bearer token, or a verifier called with the
+// request) within ~300 characters of a 401/403 reply. Python: the same next to a 401/403
+// response or a raise. Host/Origin reads are not credentials (that is the Host check).
+const JS_CRED = /\bauthorization\b|x-api-key|\bapi[_-]?key\b|\bbearer\b|\btoken\b|\bjwt\b|\bcredentials?\b|\b(?:verify|validate|check|authenticate|authorize)\w*\s*\(\s*(?:req|request|ctx|c|event)\b/i;
+const JS_DENY = /\bstatus\s*\(\s*40[13]\s*\)|\bwriteHead\s*\(\s*40[13]\b|\bstatusCode\s*=\s*40[13]\b|\bsendStatus\s*\(\s*40[13]\s*\)|\bstatus\s*:\s*40[13]\b|\bunauthori[sz]ed\s*\(|\bforbidden\s*\(|\bthrow\s+new\s+\w*(?:Unauthori[sz]ed|Forbidden|Auth\w*)\w*\s*\(/gi;
+const JS_SDK_AUTH = /\brequireBearerAuth\s*\(|\bpassport\s*\.\s*authenticate\s*\(|\bexpress[Jj]wt\s*\(|\bexpressjwt\s*\(/g;
+const PY_CRED_RE = /\bauthorization\b|x-api-key|\bapi[_-]?key\b|\bbearer\b|\btoken\b|\bjwt\b|\bcredentials?\b/i;
+// Broad form (any raise) is used only for an imported guard that is also wired in
+// (decorator, Depends, middleware); a raise in the transport file itself must name an
+// auth failure.
+const PY_DENY = /\bstatus_code\s*=\s*40[13]\b|\bHTTP_40[13]_\w+|\braise\s+(?:[\w.]+\.)?\w*(?:Error|Exception|Unauthori[sz]ed\w*|Forbidden\w*|Denied)\b/g;
+const PY_DENY_STRICT = /\bstatus_code\s*=\s*40[13]\b|\bHTTP_40[13]_\w+|\braise\s+(?:[\w.]+\.)?(?:\w*Unauthori[sz]ed\w*|\w*Forbidden\w*|PermissionError|PermissionDenied|\w*Auth(?:entication|orization)?Error)\b/g;
+// SDK auth on the Python side: the server object carries it wherever it is served.
+const PY_SDK_AUTH = /\bAuthSettings\s*\(|\bauth_server_provider\s*=\s*(?!None\b)\w|\btoken_verifier\s*=\s*(?!None\b)\w|\bFastMCP\s*\((?:[^()]|\([^()]*\))*\bauth\s*=\s*(?!None\b)\w|\bRequireAuthMiddleware\b|\bBearerAuthBackend\s*\(/g;
+// A guard that waves the request through when no credential is configured, in the
+// guard's own body: `if (!TOKEN) return next()` / `if not settings.key: return await call_next(request)`.
+const SKIP_WHEN_UNSET = /\bif\s*\(\s*!\s*[\w.?$]+\s*\)\s*(?:\{\s*)?return\s+(?:await\s+)?next\s*\(|\bif\s+not\s+[\w.]+\s*:\s*\n?\s*return\s+(?:await\s+)?call_next\b/;
+function authHits(code, py, strictDeny = false) {
+    const out = [];
+    if (OPTIONAL_AUTH.test(code))
+        return out;
+    for (const m of code.matchAll(py ? (strictDeny ? PY_DENY_STRICT : PY_DENY) : JS_DENY)) {
+        const i = m.index ?? 0;
+        const near = code.slice(Math.max(0, i - 300), i + 120);
+        if ((py ? PY_CRED_RE : JS_CRED).test(near))
+            out.push({ idx: i, sdk: false });
+    }
+    for (const m of code.matchAll(py ? PY_SDK_AUTH : JS_SDK_AUTH))
+        out.push({ idx: m.index ?? 0, sdk: true });
+    return out;
+}
+// Names a guard can be wired by: the enclosing function / arrow const / class.
+function enclosingNames(code, idx, py) {
+    const before = code.slice(0, idx);
+    const names = new Set();
+    const last = (re) => { let n; for (const m of before.matchAll(re))
+        n = m[1] ?? m[2] ?? m[3]; if (n)
+        names.add(n); };
+    if (py) {
+        last(/^[ \t]*(?:async\s+)?def\s+(\w+)/gm);
+        last(/^(?:async\s+)?def\s+(\w+)/gm);
+        last(/^class\s+(\w+)/gm);
+    }
+    else {
+        last(/\bfunction\s*\*?\s*([A-Za-z_$][\w$]*)\s*\(|\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]{0,80})?=\s*(?:async\s+)?(?:function\b|\([^)]*\)\s*(?::[^=]{0,80})?=>|[A-Za-z_$][\w$]*\s*=>)|\bclass\s+([A-Za-z_$][\w$]*)/g);
+    }
+    return [...names];
+}
+const ENV_GATED = /\bif\b[^\n]*(?:process\.env|os\s*\.\s*(?:getenv|environ)|\benv\s*[.[]|settings\s*\.|config\s*\.)/i;
+const envGated = (code, idx) => {
+    const lineStart = code.lastIndexOf('\n', idx - 1) + 1;
+    const prevStart = code.lastIndexOf('\n', Math.max(0, lineStart - 2)) + 1;
+    return ENV_GATED.test(code.slice(prevStart, code.indexOf('\n', idx) < 0 ? code.length : code.indexOf('\n', idx)));
+};
+// A guard mounted on a literal path is credited only on the MCP endpoint (or `/`).
+const MCP_PATH = /['"`](\/[\w\/.-]*(?:mcp|sse|messages?)\b[\w\/.-]*)['"`]/gi;
+function routeOk(first, mcpPaths) {
+    const lit = /^['"`]([^'"`]*)['"`]$/.exec(first.trim());
+    if (!lit)
+        return true;
+    const p = lit[1];
+    return p === '/' || p === '*' || p === '/*' || /mcp|sse|message/i.test(p) || mcpPaths.some((x) => x.startsWith(p));
+}
+const ROUTE_CALL = /\.\s*(?:use|get|post|put|patch|delete|all|route)\s*\(/g;
+// The innermost JS mount/route call whose argument list contains `idx`, with its first
+// argument (a path literal or the handler). Python routes are decorators; not read here.
+function enclosingRoute(code, idx, py) {
+    if (py)
+        return null;
+    const from = Math.max(0, idx - 3000);
+    let best = null;
+    for (const m of code.slice(from, idx).matchAll(ROUTE_CALL)) {
+        const open = from + (m.index ?? 0) + m[0].length - 1;
+        const arg = callArg(code, open);
+        if (open + arg.length + 1 >= idx && arg.length < 3000) {
+            const args = argList(arg);
+            best = { open, first: args.length > 1 ? args[0] : '' };
+        }
+    }
+    return best;
+}
+// Is the guard at `hit` in `file` wired in, judged over the files in `scope`?
+function wired(file, hit, scope, mcpPaths) {
+    const { code, py } = file;
+    if (envGated(code, hit.idx))
+        return false;
+    if (py && hit.sdk)
+        return true; // the server object carries SDK auth wherever it is served
+    // Lexically inside a mount/route call in its own module: app.use((req, res, next) => { ... 401 ... }).
+    const route = enclosingRoute(code, hit.idx, py);
+    if (route)
+        return !envGated(code, route.open) && routeOk(route.first, mcpPaths);
+    const names = enclosingNames(code, hit.idx, py);
+    // Body of the guard up to the hit: a guard that waves the request through when no
+    // credential is configured is optional auth.
+    if (SKIP_WHEN_UNSET.test(code.slice(Math.max(0, hit.idx - 600), hit.idx)))
+        return false;
+    // Aliases (`import { requireAuth as guard }`, `import guard from './auth'` for a default export).
+    const all = new Set(names);
+    for (const n of names)
+        for (const f of scope)
+            for (const m of f.code.matchAll(new RegExp('\\b' + esc(n) + '\\s+as\\s+([A-Za-z_$][\\w$]*)', 'g')))
+                all.add(m[1]);
+    if (!py && /export\s+default\s+(?:async\s+)?(?:function|\()/.test(code.slice(Math.max(0, hit.idx - 3000), hit.idx))) {
+        const st = file.rel.split(/[\\/]/).pop()?.replace(/\.\w+$/, '') ?? '';
+        for (const f of scope)
+            for (const m of f.code.matchAll(new RegExp(`import\\s+([A-Za-z_$][\\w$]*)\\s+from\\s*['"\`]\\.[^'"\`]*\\b${esc(st)}(?:\\.\\w+)?['"\`]`, 'g')))
+                all.add(m[1]);
+    }
+    for (const n of all) {
+        const N = esc(n);
+        for (const f of scope) {
+            const c = f.code;
+            if (f.py) {
+                for (const m of c.matchAll(new RegExp(`\\badd_middleware\\s*\\(\\s*${N}\\b|\\bMiddleware\\s*\\(\\s*${N}\\b|^[ \\t]*@${N}\\b|\\bDepends\\s*\\(\\s*${N}\\b|(?<!\\bdef\\s+)\\b${N}\\s*\\(\\s*(?:request|req|ctx|headers|scope|app)\\b|@\\w+\\s*\\.\\s*middleware\\s*\\([^)]*\\)\\s*\\n\\s*(?:async\\s+)?def\\s+${N}\\b|\\bmiddleware\\s*=\\s*\\[[^\\]]*\\b${N}\\b`, 'gm'))) {
+                    if (!envGated(c, m.index ?? 0))
+                        return true;
+                }
+            }
+            else {
+                for (const m of c.matchAll(ROUTE_CALL)) {
+                    const open = (m.index ?? 0) + m[0].length - 1;
+                    const arg = callArg(c, open);
+                    if (!new RegExp(`(?<![.\\w$])${N}\\b`).test(arg))
+                        continue;
+                    const args = argList(arg);
+                    // `app.post('/mcp', handler)`: the guard is a handler on that route. Our name
+                    // must not be the route string itself.
+                    if (!envGated(c, m.index ?? 0) && routeOk(args.length > 1 ? args[0] : '', mcpPaths))
+                        return true;
+                }
+                for (const m of c.matchAll(new RegExp(`(?<![.\\w$])(?<!\\bfunction\\s*\\*?\\s*)${N}\\s*\\(\\s*(?:req|request|ctx|c|event)\\b`, 'g'))) {
+                    if (!envGated(c, m.index ?? 0))
+                        return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+// Python processes that serve an ASGI/HTTP app (not stdio).
+const PY_LISTENER = /\buvicorn\s*\.\s*(?:run|Server)\s*\(|\bhypercorn\b|\bgranian\b|\bweb\s*\.\s*run_app\s*\(|(?<![.\w])serve\s*\(\s*\w|\.run\s*\([^)]*\btransport\s*=\s*(?!['"]stdio['"])|\.run_(?:streamable_http|sse|http)_async\s*\(|\.run\s*\([^)]*\b(?:host|port)\s*=|\bmake_server\s*\(|\bgunicorn\b/;
+export function fileContext(key, project, graph, deployText) {
+    const self = project.get(key);
+    if (!self)
+        return {};
+    const gate = self.py ? /\bFastMCP\b|streamable[_-]?http|mcp\.server|StreamableHTTP|SSEServerTransport|CORSMiddleware/i : /StreamableHTTPServerTransport|SSEServerTransport|\bMcpServer\b|\.listen\s*\(|\bcors\b/;
+    if (!gate.test(self.code))
+        return {};
+    // Import closure, depth 1-2.
+    const d1 = graph.get(key) ?? [];
+    const closure = new Set(d1);
+    for (const k of d1)
+        for (const k2 of graph.get(k) ?? [])
+            if (k2 !== key)
+                closure.add(k2);
+    const scopeKeys = [key, ...closure];
+    const scope = scopeKeys.map((k) => project.get(k)).filter(Boolean);
+    const mcpPaths = scope.flatMap((f) => [...f.code.matchAll(MCP_PATH)].map((m) => m[1]));
+    const lineOf = (f, idx) => `${f.rel}:${f.code.slice(0, idx).split('\n').length}`;
+    let authAt = null, importedAuthAt = null;
+    for (const k of scopeKeys) {
+        const f = project.get(k);
+        if (!f)
+            continue;
+        for (const hit of authHits(f.code, f.py, k === key)) {
+            // In the transport file itself the guard needs no further wiring, but it must not sit
+            // behind an env flag, wave unset credentials through, or guard a different route.
+            const route = k === key ? enclosingRoute(f.code, hit.idx, f.py) : null;
+            const ok = k === key
+                ? !envGated(f.code, hit.idx) && !SKIP_WHEN_UNSET.test(f.code.slice(Math.max(0, hit.idx - 600), hit.idx)) && (!route || routeOk(route.first, mcpPaths))
+                : wired(f, hit, scope, mcpPaths);
+            if (!ok)
+                continue;
+            if (k === key) {
+                authAt ??= lineOf(f, hit.idx);
+            }
+            else {
+                importedAuthAt ??= lineOf(f, hit.idx);
+            }
+        }
+    }
+    authAt ??= importedAuthAt;
+    let pyNoListener = false;
+    if (self.py) {
+        // Reverse closure: files that import this one, depth 1-2.
+        const importers = (t) => [...graph].filter(([, deps]) => deps.includes(t)).map(([k]) => k);
+        const r1 = importers(key);
+        const rev = new Set([key, ...r1]);
+        for (const k of r1)
+            for (const k2 of importers(k))
+                rev.add(k2);
+        const listened = [...rev].some((k) => PY_LISTENER.test(project.get(k)?.code ?? ''));
+        const modPath = key.replace(/\.py$/, '').replace(/\/__init__$/, '');
+        const names = [...new Set([modPath.split('/').pop() ?? '', modPath.replace(/\//g, '.')])].filter(Boolean);
+        const deployed = [...rev].some((k) => {
+            const mp = k.replace(/\.py$/, '').replace(/\/__init__$/, '');
+            return [mp.split('/').pop() ?? '', mp.replace(/\//g, '.'), ...names].some((n) => n && new RegExp(`(?:uvicorn|hypercorn|gunicorn|granian|daphne|fastmcp\\s+run|mcp\\s+run)\\b[^\\n]*\\b${esc(n)}\\b`).test(deployText));
+        });
+        pyNoListener = !listened && !deployed;
+    }
+    return { authAt, importedAuthAt, pyNoListener };
 }
 // ── comment stripping (keeps string literals and newlines; drops comments and
 //    Python statement-position docstrings so commented-out code can't trigger) ─
@@ -755,7 +1053,7 @@ const authenticates = (code) => AUTH_IN_FILE.test(code) && !OPTIONAL_AUTH.test(c
 // "Is this client local?" asked with a substring test.
 const SUBSTR_LOOPBACK_JS = /\b\w*(?:ip|Ip|IP|addr|Addr|address|Address|remote|Remote)\w*\s*(?:\?\.|\.)\s*includes\(\s*['"`]::1['"`]\s*\)/g;
 const SUBSTR_LOOPBACK_PY = /['"]::1['"]\s+in\s+\w*(?:ip|addr|address|remote|client_host|peer)\w*\b(?!\s*\()/g;
-function scanFile(code, py, rel, strict, sdkHostGuard = false, projectMcpHttp = false, toolImported = false) {
+function scanFile(code, py, rel, strict, sdkHostGuard = false, projectMcpHttp = false, toolImported = false, ctx = {}) {
     const out = [];
     const lineAt = lineIndexer(code);
     const risky = strict ? 'error' : 'warn';
@@ -826,8 +1124,10 @@ function scanFile(code, py, rel, strict, sdkHostGuard = false, projectMcpHttp = 
         }
     }
     // ---- filesystem bounds (file-scoped guard; external-path-only flag) ----
+    // Unreleased: Python also accepts `.resolve(strict=True)` and the pathlib containment test
+    // `target.is_relative_to(base)` (the 3.9+ spelling of the startswith/commonpath check).
     const guarded = py
-        ? /os\.path\.realpath|realpath\s*\(|\.resolve\s*\(\)/.test(code) && /startswith|commonpath|relpath|['"]\.\.['"]/.test(code)
+        ? /os\.path\.realpath|realpath\s*\(|\.resolve\s*\(\s*(?:strict\s*=\s*\w+\s*)?\)/.test(code) && /startswith|commonpath|relpath|\.is_relative_to\s*\(|['"]\.\.['"]/.test(code)
         : /path\.resolve|path\.normalize|realpath|\bresolve\s*\(|\bnormalize\s*\(/.test(code) && /startsWith|path\.relative|\brelative\s*\(|['"]\.\.['"]/.test(code);
     const SYS_ROOT = /homedir|tmpdir|__dirname|import\.meta|process\.env|os\.getcwd|Path\.home|\bcwd\b|realpath|dirname\s*\(/i;
     const fsPat = py
@@ -1026,6 +1326,39 @@ function scanFile(code, py, rel, strict, sdkHostGuard = false, projectMcpHttp = 
         }
         return any;
     };
+    // Unreleased: a concatenated string that is plainly prose is not a query: the value of a
+    // description / title / summary / help key (or a zod .describe(...)), or text whose only
+    // "statement" is a keyword list ("SELECT / FROM / WHERE"), with no target after the verb.
+    const PROSE_KEY = /(?:\b(?:description|title|summary|help|helpText|desc|usage|hint|instructions)['"]?\s*[:=]|\.describe\s*\()\s*\(?\s*$/i;
+    const chainStart = (s) => {
+        let start = s.start;
+        for (;;) {
+            let j = start - 1;
+            while (j >= 0 && /\s/.test(code[j]))
+                j--;
+            if (code[j] !== '+')
+                return start;
+            j--;
+            while (j >= 0 && /\s/.test(code[j]))
+                j--;
+            const prev = strs.find((p) => p.end === j + 1);
+            if (!prev)
+                return start;
+            start = prev.start;
+        }
+    };
+    const keywordListOnly = (body) => {
+        let any = false;
+        for (const m of body.matchAll(new RegExp(STMT, 'gi'))) {
+            any = true;
+            const tail = body.slice((m.index ?? 0) + m[0].length);
+            const selectList = /^SELECT\s*(?:[\/,|]|\band\b|\bor\b)\s*FROM$/i.test(m[0].replace(/\s+/g, ' '));
+            if (!selectList && !/^\s*(?:[\/,|]|\band\b|\bor\b)/i.test(tail))
+                return false;
+        }
+        return any;
+    };
+    const proseConcat = (s) => PROSE_KEY.test(code.slice(Math.max(0, chainStart(s) - 60), chainStart(s))) || keywordListOnly(s.body);
     for (const s of strs) {
         if (!isSqlShape(sqlShape(s)))
             continue;
@@ -1037,7 +1370,7 @@ function scanFile(code, py, rel, strict, sdkHostGuard = false, projectMcpHttp = 
         }
         else if (!py) {
             const before = code.slice(Math.max(0, s.start - 2), s.start), after = code.slice(s.end, s.end + 2);
-            if (/\+\s*$/.test(before) || /^\s*\+/.test(after))
+            if ((/\+\s*$/.test(before) || /^\s*\+/.test(after)) && !proseConcat(s))
                 flagSql(s.start, 'concatenation');
         }
         else if (s.fstring) {
@@ -1169,7 +1502,10 @@ function scanFile(code, py, rel, strict, sdkHostGuard = false, projectMcpHttp = 
         }
         return false;
     })();
-    const hostTrustIsLoopbackOnly = inFileGuard && (LOOPBACK_HOST_TRUST.test(code) || loopbackListCheck) && !authenticates(code);
+    const hostTrustIsLoopbackOnly = inFileGuard && (LOOPBACK_HOST_TRUST.test(code) || loopbackListCheck) && !authenticates(code) && !ctx.authAt;
+    // Unreleased: a guard that rejects requests with no credential, found in this file or in a
+    // module it imports (depth 1-2), wired on the MCP route. Named in the finding.
+    const authNote = ctx.authAt ? `authentication was found at ${ctx.authAt}${ctx.authAt === ctx.importedAuthAt ? ' (imported)' : ''} (a guard that rejects requests without a credential, or an SDK auth provider); confirm every MCP route is behind it` : '';
     const spoofableNote = 'the Host/Origin check only accepts loopback names, and those headers are set by the caller: a remote machine can send "Host: localhost" and pass. The check stops browser DNS rebinding, not a direct remote caller. Bind 127.0.0.1, or authenticate';
     const guardNote = inFileGuard ? 'the file performs a manual Host/Origin check' : 'the project mounts the MCP SDK Host-validation middleware (confirm it covers this route)';
     // A serverless function (Vercel/Netlify/Workers/Next route handler) with no
@@ -1189,6 +1525,10 @@ function scanFile(code, py, rel, strict, sdkHostGuard = false, projectMcpHttp = 
             const idx = m.index ?? 0;
             if (inStr(idx) && !/Access-Control/.test(m[0]))
                 continue;
+            if (ctx.authAt) {
+                add('transport', 'ok', idx, `CORS allows every origin on an MCP HTTP server, but ${authNote} — a page cannot present the credential; list your origins anyway`);
+                continue;
+            }
             if (serverless) {
                 add('transport', 'ok', idx, 'CORS allows every origin on a serverless MCP handler with no authentication in this file — a public endpoint by deployment; confirm it is meant to be open to everyone');
                 continue;
@@ -1249,6 +1589,8 @@ function scanFile(code, py, rel, strict, sdkHostGuard = false, projectMcpHttp = 
                 // so this is a hardening note, not a risky exposure. (Confirm every tool
                 // route is actually behind that auth, not just some of them.)
                 add('transport', 'ok', idx, 'StreamableHTTPServerTransport without enableDnsRebindingProtection: true, but this file authenticates requests — DNS rebinding dead-ends at auth; set the flag anyway as defence in depth, and confirm every route is behind the check');
+            else if (ctx.authAt)
+                add('transport', 'ok', idx, `StreamableHTTPServerTransport without enableDnsRebindingProtection: true, but ${authNote} — DNS rebinding dead-ends at auth; set the flag anyway as defence in depth`);
             else if (serverless)
                 add('transport', 'ok', idx, 'StreamableHTTPServerTransport in a serverless handler (public endpoint; DNS rebinding does not apply)');
             else
@@ -1282,12 +1624,17 @@ function scanFile(code, py, rel, strict, sdkHostGuard = false, projectMcpHttp = 
                 const h = quoted[1];
                 if (/^(?:127\.0\.0\.1|localhost|::1|\[::1\])$/.test(h))
                     add('transport', 'ok', idx, `HTTP listener bound to loopback ('${h}')`);
+                else if (/^(?:0\.0\.0\.0|::|\[::\]|)$/.test(h) && ctx.authAt)
+                    add('transport', 'ok', idx, `HTTP listener on '${h || '0.0.0.0'}' (all interfaces), but ${authNote}`);
                 else if (/^(?:0\.0\.0\.0|::|\[::\]|)$/.test(h) && hostTrustIsLoopbackOnly)
                     add('transport', risky, idx, `HTTP listener bound to '${h || '0.0.0.0'}' (all interfaces), and ${spoofableNote}`);
                 else if (/^(?:0\.0\.0\.0|::|\[::\]|)$/.test(h))
                     add('transport', manualHostCheck ? 'ok' : risky, idx, manualHostCheck ? `HTTP listener on '${h || '0.0.0.0'}' but ${guardNote}` : `HTTP listener bound to '${h || '0.0.0.0'}' (all interfaces) — exposes MCP tools to the LAN; bind 127.0.0.1/localhost unless remote exposure is intended and authenticated`);
                 else
                     add('transport', 'ok', idx, `HTTP listener bound to a configured host ('${h}')`);
+            }
+            else if (exposed && ctx.authAt) {
+                add('transport', 'ok', idx, `HTTP listener with no explicit bind host (all interfaces), but ${authNote}`);
             }
             else if (exposed && hostTrustIsLoopbackOnly) {
                 add('transport', risky, idx, `HTTP listener with no bind host (Node defaults to all interfaces), and ${spoofableNote}`);
@@ -1306,6 +1653,10 @@ function scanFile(code, py, rel, strict, sdkHostGuard = false, projectMcpHttp = 
         // can be set directly or via an os.getenv(..., "0.0.0.0") / os.environ.get(...,
         // "0.0.0.0") default fallback, and on uvicorn.run / mcp.run / app.run OR in the
         // FastMCP(...) constructor (FastMCP(host=...) is as exposing as mcp.run(host=...)).
+        // Unreleased: an app built only to answer frames in-process (never handed to uvicorn,
+        // serve() or run(transport=http) here or in a module that imports this one, and not
+        // named in a deploy file) has no socket, so it is not a network exposure.
+        const noListenerNote = 'no listener for this app exists in the repo (no uvicorn/serve/run(transport=...) here, in a module that imports it, or in a deploy file) — in-process use, not a network exposure; if you do serve it over HTTP, this finding applies';
         const ALL = '(?:0\\.0\\.0\\.0|::)';
         const LOOP = '(?:127\\.0\\.0\\.1|localhost)';
         const envDefault = (ip) => `os\\.(?:getenv|environ\\.get)\\s*\\([^)]*,\\s*['"]${ip}['"]\\s*\\)`;
@@ -1316,7 +1667,11 @@ function scanFile(code, py, rel, strict, sdkHostGuard = false, projectMcpHttp = 
             if (inStr(idx))
                 continue;
             const opts = callArg(code, code.indexOf('(', idx));
-            if (allIface.test(opts))
+            if (allIface.test(opts) && ctx.authAt)
+                add('transport', 'ok', idx, `MCP HTTP server bound to host='0.0.0.0' (all interfaces), but ${authNote}`);
+            else if (allIface.test(opts) && ctx.pyNoListener)
+                add('transport', 'ok', idx, `MCP server configured with host='0.0.0.0', but ${noListenerNote}`);
+            else if (allIface.test(opts))
                 add('transport', risky, idx, "MCP HTTP server bound to host='0.0.0.0' (all interfaces) — exposes tools on the LAN; bind host='127.0.0.1' unless remote exposure is intended and authenticated");
             else if (loopHost.test(opts))
                 add('transport', 'ok', idx, 'MCP HTTP server bound to a loopback host');
@@ -1344,6 +1699,10 @@ function scanFile(code, py, rel, strict, sdkHostGuard = false, projectMcpHttp = 
             else if (/\benable_dns_rebinding_protection\s*=\s*False\b/.test(opts)) {
                 if (pyAuthed)
                     add('transport', 'ok', idx, 'DNS-rebinding protection is switched off (enable_dns_rebinding_protection=False), but this file authenticates requests — rebinding dead-ends at auth; switch it back on as defence in depth, and confirm every route is behind that auth');
+                else if (ctx.authAt)
+                    add('transport', 'ok', idx, `DNS-rebinding protection is switched off (enable_dns_rebinding_protection=False), but ${authNote} — rebinding dead-ends at auth; switch it back on as defence in depth`);
+                else if (ctx.pyNoListener)
+                    add('transport', 'ok', idx, `DNS-rebinding protection is switched off (enable_dns_rebinding_protection=False), but ${noListenerNote}`);
                 else
                     add('transport', risky, idx, 'DNS-rebinding protection is switched off (enable_dns_rebinding_protection=False) on an MCP HTTP server with no authentication in this file — a page on any site the user visits can reach this server via DNS rebinding and call its tools; set it to True with allowed_hosts/allowed_origins');
             }
@@ -1363,6 +1722,14 @@ function scanFile(code, py, rel, strict, sdkHostGuard = false, projectMcpHttp = 
                 continue;
             if (pyAuthed)
                 continue;
+            if (ctx.authAt) {
+                add('transport', 'ok', idx, `CORS allows every origin on an MCP HTTP server, but ${authNote} — a page cannot present the credential; list your origins anyway`);
+                continue;
+            }
+            if (ctx.pyNoListener) {
+                add('transport', 'ok', idx, `CORS allows every origin, but ${noListenerNote}`);
+                continue;
+            }
             add('transport', risky, idx, `CORS allows every origin on an MCP HTTP server and this file ${OPTIONAL_AUTH.test(code) ? 'only authenticates when a credential is configured' : 'applies no authentication'} — any website the user visits can call the server and read its replies; list the allowed origins or require a credential`);
         }
     }
@@ -1378,11 +1745,29 @@ function scanFile(code, py, rel, strict, sdkHostGuard = false, projectMcpHttp = 
                     continue;
                 add('authz', risky, idx, 'token signed with no expiry in this file (no expiresIn / exp / setExpirationTime) \u2014 a leaked non-expiring token can be replayed indefinitely; set a short expiry and rotate');
             }
-        for (const m of code.matchAll(/\bredirect_?ur[il]\w*\s*\.\s*(?:startsWith|includes|indexOf|search)\s*\(/gi)) {
+        // Unreleased: `client.redirectUris.includes(uri)` is Array membership (an exact match
+        // against the registered list), not a substring test. A receiver named as a collection
+        // (redirectUris, redirect_uri_list, allowedRedirectUrlSet) or declared as an array/Set
+        // is read as a list when the method is includes/indexOf. String receivers keep firing,
+        // and so does a string allowlist that "includes" the redirect URI.
+        const declaredAsList = (name) => new RegExp(String.raw `\b${esc(name)}\s*(?::\s*(?:readonly\s+)?(?:string\[\]|Array<|Set<|ReadonlyArray<|List\[|list\[|set\[)[^=;\n]*)?(?:=|:)\s*(?:\[|new\s+Set\b|Object\.freeze\s*\(\s*\[|set\s*\(|frozenset\s*\()`).test(code);
+        const declaredAsString = (name) => new RegExp(String.raw `\b(?:const|let|var)\s+${esc(name)}\s*(?::\s*string\s*)?=\s*['"\`]|\b${esc(name)}\s*:\s*string\b(?!\[)`).test(code);
+        for (const m of code.matchAll(/\b(redirect_?ur[il]\w*)\s*\.\s*(startsWith|includes|indexOf|search)\s*\(/gi)) {
             const idx = m.index ?? 0;
             if (inStr(idx))
                 continue;
+            const list = /(?:[^s]s|_?list|_?set|_?array|_?arr)$/i.test(m[1]) || declaredAsList(m[1]);
+            if (list && /^(?:includes|indexOf)$/i.test(m[2]))
+                continue;
             add('authz', risky, idx, 'redirect URI validated by prefix/substring (startsWith/includes) rather than an exact allowlist \u2014 bypassable (e.g. https://app.com.evil.com); match the full redirect_uri against an exact allowlist');
+        }
+        for (const m of code.matchAll(/\b([A-Za-z_$][\w$]*)\s*\.\s*(?:includes|indexOf)\s*\(\s*(?:[\w$]+\s*\.\s*)?redirect_?ur[il]\w*\s*\)/gi)) {
+            const idx = m.index ?? 0;
+            if (inStr(idx))
+                continue;
+            if (/^redirect_?ur[il]/i.test(m[1]) || !declaredAsString(m[1]))
+                continue;
+            add('authz', risky, idx, 'redirect URI validated by substring (a string allowlist .includes(redirect_uri)) rather than an exact allowlist \u2014 any substring of the allowed value passes; match the full redirect_uri against a list of exact values');
         }
         for (const m of code.matchAll(/\ballowed_?(?:origins|redirects|redirect_?uris|callbacks)\b\s*[:=]\s*\[[^\]]{0,200}?['"`]\*['"`]/gi)) {
             const idx = m.index ?? 0;

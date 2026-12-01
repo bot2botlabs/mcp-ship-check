@@ -668,3 +668,53 @@ test('sinks transport: listen({ port, host: undefined }) is an omitted host, a h
   assert.equal(o.report.results.find(r => r.message.startsWith('server.ts:5 '))?.level, 'warn');
   assert.match(msg(6), /configured host variable/);
 });
+
+// ---- unreleased: scanner noise fixes (auth in another module, in-process apps, pathlib guard, list membership, prose SQL) ----
+const noiseTransport = async (name) => (await sinks(fixture(`sinks-noise-transport/${name}`), { strict: true })).report.results.filter(r => r.id === 'transport');
+test('sinks transport: auth in an imported module (TS app builder, Python middleware / provider / decorator) or a same-file verifier is credited with its location', async () => {
+  const cases = {
+    'ok-ts-app-module': [['server.ts:9', 'auth.ts:7 (imported)'], ['server.ts:13', 'auth.ts:7 (imported)']],
+    'ok-ts-verifier': [['server.ts:12', 'server.ts:9']],
+    'ok-py-middleware': [['server.py:13', 'auth.py:14 (imported)'], ['server.py:10', 'auth.py:14 (imported)']],
+    'ok-py-provider': [['server.py:6', 'settings.py:7 (imported)']],
+    'ok-py-decorator': [['server.py:5', 'auth.py:15 (imported)']],
+  };
+  for (const [name, expected] of Object.entries(cases)) {
+    const t = await noiseTransport(name);
+    assert.deepEqual(t.filter(r => r.level !== 'ok'), [], `${name}: ${JSON.stringify(t)}`);
+    for (const [at, where] of expected) {
+      assert.ok(t.some(r => r.message.startsWith(at + ' ') && r.message.includes(`authentication was found at ${where}`)), `${name} ${at} should credit ${where}: ${JSON.stringify(t)}`);
+    }
+  }
+});
+test('sinks transport: no auth anywhere, a logging-only middleware, an env-flagged guard and a guard on another route still warn', async () => {
+  for (const name of ['bad-ts-no-auth', 'bad-ts-log-only', 'bad-ts-env-flag', 'bad-ts-other-route']) {
+    const bad = (await noiseTransport(name)).filter(r => r.level === 'error').map(r => r.message.split(' — ')[0]);
+    assert.deepEqual(bad, ['server.ts:5', 'server.ts:8'], name);
+  }
+  const py = (await noiseTransport('bad-py-log-only')).filter(r => r.level === 'error');
+  assert.equal(py.length, 1, JSON.stringify(py));
+  assert.match(py[0].message, /server\.py:9 — MCP HTTP server bound to host='0\.0\.0\.0'/);
+});
+test('sinks transport (python): an app only used in-process (no listener in the repo) is a note; a listener in an importing module or a deploy file keeps the finding', async () => {
+  const inproc = await noiseTransport('ok-py-inprocess');
+  assert.deepEqual(inproc.filter(r => r.level !== 'ok'), [], JSON.stringify(inproc));
+  assert.ok(inproc.some(r => /bridge\.py:6 — DNS-rebinding protection is switched off.*no listener for this app exists in the repo/.test(r.message)), JSON.stringify(inproc));
+  for (const name of ['bad-py-listener', 'bad-py-deployed']) {
+    const t = await noiseTransport(name);
+    assert.deepEqual(t.filter(r => r.level === 'error').map(r => r.message.split(' — ')[0]), ['bridge.py:5'], `${name}: ${JSON.stringify(t)}`);
+  }
+});
+test('sinks fs (python): resolve() + is_relative_to / resolve(strict=True) + startswith are guards; resolve() alone is not', async () => {
+  const o = await sinks(fixture('sinks-noise-fs'));
+  assert.deepEqual(byFile(o, 'fs'), ['unchecked.py:12'], JSON.stringify(o.report.results));
+  for (const f of ['relative_to.py:14', 'strict_prefix.py:14']) assert.ok(o.report.results.some(r => r.id === 'fs' && r.level === 'ok' && r.message.startsWith(f + ' ') && /containment guard/.test(r.message)), f);
+});
+test('sinks authz: list membership on registered redirect URIs is exact; string prefix/substring tests still warn', async () => {
+  const o = await sinks(fixture('sinks-noise-authz'));
+  assert.deepEqual(byFile(o, 'authz'), ['substring.ts:3', 'substring.ts:4', 'substring.ts:5'], JSON.stringify(o.report.results));
+});
+test('sinks sql: SQL words in description/title/.describe() prose or a keyword list are not a query; concatenated and f-string queries still warn', async () => {
+  const o = await sinks(fixture('sinks-noise-sql'));
+  assert.deepEqual(byFile(o, 'sql'), ['query.py:2', 'query.ts:2', 'query.ts:4'], JSON.stringify(o.report.results));
+});
