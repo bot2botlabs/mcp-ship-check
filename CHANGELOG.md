@@ -3,6 +3,46 @@
 All notable changes to `mcp-ship-check` are recorded here. This project aims to
 follow semantic versioning.
 
+## Unreleased
+### Fixed
+Four false-positive shapes, all confirmed by hand in a scan of 201 servers.
+- `transport` family: **auth that lives in another module.** For the file that builds the
+  MCP transport or calls `listen()`, the scanner now follows local relative imports (depth
+  1 to 2). It credits authentication when a guard rejects a request that has no credential
+  and is wired onto the MCP route. Rejecting means a 401/403 or a raise next to a
+  credential read. Wired means mounted with `app.use` / `add_middleware`, used as a
+  decorator or `Depends`, or called with the request. An SDK auth provider or verifier also
+  counts (`AuthSettings`, `token_verifier=`, `auth_server_provider=`, `FastMCP(auth=...)`,
+  `requireBearerAuth`). The finding becomes `ok` and names where the auth was found
+  (`file:line`). This covers open CORS, a missing DNS-rebinding flag, and all-interfaces
+  binds (`listen` / `uvicorn.run(host="0.0.0.0")` / `FastMCP(host="0.0.0.0")`). Shapes
+  recognised: an Express app built by an imported `buildApp()` that mounts the guard; a
+  same-file verifier such as `verifyToken(req)` followed by a 401; a Starlette middleware
+  class imported from another module; FastMCP configured with an auth provider in an
+  imported settings module; an imported decorator that raises on a missing key.
+  Not credited: middleware that only logs, a guard behind an env flag
+  (`if (process.env.X) app.use(guard)`), a guard that waves the request through when no
+  credential is configured, and a guard mounted on a different route than the MCP endpoint
+  (`app.use('/admin', guard)`).
+- `transport` family, Python: an MCP app that is only used in-process is reported as a
+  note, not a network exposure. In-process means no `uvicorn` / `serve()` /
+  `run(transport=...)` listener in its own file, in a module that imports it (depth 1 to
+  2), or in a deploy file (`Procfile`, `Dockerfile`, `*.toml`, `*.sh`, ...) that names
+  the module.
+- `fs` family, Python: `target.is_relative_to(base)` after `.resolve()`, and
+  `.resolve(strict=True)`, now count as a resolve-and-containment guard.
+- `authz` family: `client.redirectUris.includes(uri)` checks membership in a list
+  (an exact match), so it is no longer reported as a prefix or substring check. A
+  receiver named as a collection, or declared as an array or `Set`, counts as a list
+  when the method is `includes` / `indexOf`. String tests still warn
+  (`redirectUri.startsWith(allowed)`, `redirectUri.includes("example.com")`). A string
+  allowlist that "includes" the redirect URI is now also flagged.
+- `sql` family: concatenated prose that mentions SQL words is no longer reported as a
+  query. This covers the value of a `description` / `title` / `summary` / `help` key or
+  of a zod `.describe(...)`, and a bare keyword list (`"SELECT / FROM / WHERE"`).
+  Concatenated and f-string queries still warn.
+- Not yet measured on the calibration set.
+
 ## [0.9.8] - 2026-11-30
 ### Fixed
 - `transport` family, JS/TS: a Host or Origin check that only accepts loopback names
