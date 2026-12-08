@@ -3,7 +3,7 @@
 All notable changes to `mcp-ship-check` are recorded here. This project aims to
 follow semantic versioning.
 
-## Unreleased
+## 0.9.9 - 2026-12-08
 ### Fixed
 Four false-positive shapes, all confirmed by hand in a scan of 201 servers.
 - `transport` family: **auth that lives in another module.** For the file that builds the
@@ -42,6 +42,9 @@ Four false-positive shapes, all confirmed by hand in a scan of 201 servers.
   of a zod `.describe(...)`, and a bare keyword list (`"SELECT / FROM / WHERE"`).
   Concatenated and f-string queries still warn.
 - Not yet measured on the calibration set.
+
+### Measured
+On the 759-server calibration set, risky findings went from 6,179 (0.9.8) to 6,126: 53 fewer (25 `transport`, 23 `authz`, 3 `sql`, 2 `fs`) across 44 servers, and none added. 24 of the 25 `transport` changes are now reported as `ok` with the place the auth was found.
 
 ## [0.9.8] - 2026-11-30
 ### Fixed
