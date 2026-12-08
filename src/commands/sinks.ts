@@ -934,6 +934,11 @@ function scanFile(code: string, py: boolean, rel: string, strict: boolean, sdkHo
       if (/^`/.test(subject.trim()) && [...subject.matchAll(/\$\{([^}]*)\}/g)].every((x) => /^\s*[A-Z][A-Z0-9_]*\s*$/.test(x[1]))) { add('code', 'ok', idx, `${what} on constant text`); continue; }
       const isDeser = /pickle|dill|marshal|yaml/i.test(what);
       if (/^yaml/.test(what) && /Loader\s*=\s*(?:yaml\s*\.\s*)?(?:Safe|CSafe|Base)Loader/.test(arg)) { add('code', 'ok', idx, 'yaml.load with a safe loader'); continue; }
+      // 0.9.10: a project's own loader that says it is safe (`Loader=_ModelSafeLoader`, a SafeLoader
+      // subclass by convention), and ruamel.yaml, whose `yaml = YAML()` instance has a `.load` that
+      // is safe unless it was built with typ='unsafe'.
+      if (/^yaml/.test(what) && /Loader\s*=\s*(?:[\w.]*\.)?(?!\w*[Uu]nsafe)\w*Safe\w*Loader\b/.test(arg)) { add('code', 'ok', idx, 'yaml.load with a safe loader (project loader named Safe…Loader)'); continue; }
+      if (/^yaml\s*\.\s*load\b/.test(what) && /\bruamel\b/.test(code) && /(?:^|\n)\s*yaml\s*=\s*(?:ruamel\s*\.\s*yaml\s*\.\s*)?YAML\s*\(/.test(code) && !/YAML\s*\([^)]*typ\s*=\s*['"]unsafe['"]/.test(code)) { add('code', 'ok', idx, 'yaml.load on a ruamel.yaml YAML() instance (safe unless typ="unsafe")'); continue; }
       const lit = subject.trim();
       if (/^[rbuRBU]*(['"])(?:(?!\1)[^\\]|\\.)*\1$/.test(lit) || /^`[^`$]*`$/.test(lit) || !argIsDynamic(subject, py)) { add('code', 'ok', idx, `${what} on a literal`); continue; }
       const reach = isDeser ? (FS_DIRECT.test(subject) || FS_UNTRUSTED_NAME.test(subject)) : fsToolReach(subject);
@@ -1222,6 +1227,9 @@ function scanFile(code: string, py: boolean, rel: string, strict: boolean, sdkHo
       const first = (args[0] ?? '').trim();
       if (/^\{/.test(first) && /\bpath\s*:/.test(first) && !/\bport\s*:/.test(first)) { add('transport', 'ok', idx, 'listener on a Unix socket or named pipe (not a network bind)'); continue; }
       if (/^['"`](?:\/|\\\\\.\\pipe\\)[^'"`]*['"`]$/.test(first)) { add('transport', 'ok', idx, 'listener on a Unix socket or named pipe (not a network bind)'); continue; }
+      // 0.9.10: listen(sock) / listen(socketPath(), cb): a variable or call named for a socket or
+      // pipe path is a Unix socket too. Names that could be a port number (`socketPort`) are not matched.
+      if (/^(?:[\w$.]*[._$])?(?:sock|socket|socketPath|sockPath|socketFile|sockFile|pipe|pipeName|pipePath|ipcPath|unixPath|SOCK|SOCKET|SOCKET_PATH|SOCK_PATH|SOCKET_FILE|PIPE_NAME|PIPE_PATH|IPC_PATH|UNIX_PATH)(?:\s*\(\s*\))?$/.test(first)) { add('transport', 'ok', idx, 'listener on a Unix socket or named pipe (argument named as a socket path; not a network bind)'); continue; }
       const objHost = /^\{/.test(first) ? (/\bhost(?:name)?\s*:\s*([^,}]+)/.exec(first)?.[1] ?? (/(?:^\{|,)\s*host(?:name)?\s*(?:,|\})/.test(first) ? 'host' : null)) : null;
       const host = (objHost ?? args[1] ?? '').trim();
       const quoted = /^['"`]([^'"`]*)['"`]/.exec(host);

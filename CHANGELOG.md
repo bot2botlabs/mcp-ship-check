@@ -3,6 +3,25 @@
 All notable changes to `mcp-ship-check` are recorded here. This project aims to
 follow semantic versioning.
 
+## 0.9.10 - 2026-12-08
+### Fixed
+Three false positives found while reading the results of a 2,758-server scan.
+- `transport`: **`listen(sock)` on a Unix socket.** A `listen` call whose first argument is a
+  variable or call named for a socket or pipe path (`sock`, `socketPath()`, `SOCKET_PATH`,
+  `pipeName`, …) is a Unix socket or named pipe, not a network bind. It was reported as
+  "no bind host, all interfaces". Literal paths and `{ path }` were already handled. A name
+  that could be a port (`socketPort`) is still treated as a network bind.
+- `code`: **ruamel.yaml.** In a file that builds `yaml = YAML()` from `ruamel.yaml`,
+  `yaml.load(...)` is the round-trip loader and is safe. It is still reported when the
+  instance is built with `typ="unsafe"`.
+- `code`: **a project's own safe loader.** `yaml.load(x, Loader=_ModelSafeLoader)` and other
+  loaders named `…Safe…Loader` are treated like `SafeLoader`. A name containing `Unsafe` is not.
+
+### Measured
+On the 759-server calibration set (758 compared; one timed out in both runs' harness), risky
+findings are unchanged at 6,106: none removed, none added. The three servers the false
+positives came from now report no risky `code` or `transport` finding.
+
 ## 0.9.9 - 2026-12-08
 ### Fixed
 Four false-positive shapes, all confirmed by hand in a scan of 201 servers.

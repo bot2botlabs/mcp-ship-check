@@ -485,6 +485,10 @@ test('sinks code: eval / new Function / exec / pickle / yaml.load on tool input 
   assert.deepEqual(lines('tool.ts'), [3, 4], JSON.stringify(o.report.results));
   assert.deepEqual(lines('tool.py'), [4, 5, 6], JSON.stringify(o.report.results));
   assert.deepEqual(lines('cache.py'), []);
+  // 0.9.10: ruamel's YAML() instance and a project loader named Safe…Loader are safe; typ="unsafe" and an Unsafe…Loader are not.
+  assert.deepEqual(lines('safe_yaml.py'), [], JSON.stringify(o.report.results));
+  assert.deepEqual(lines('custom_loader.py'), [7], JSON.stringify(o.report.results));
+  assert.deepEqual(lines('unsafe_ruamel.py'), [7], JSON.stringify(o.report.results));
 });
 
 test('sinks transport: a serverless handler is a public endpoint, reported as a note', async () => {
@@ -583,6 +587,9 @@ test('sinks transport: object-form listen and Unix sockets are read correctly', 
   assert.match(msg(5), /Unix socket/); assert.match(msg(6), /Unix socket/);
   assert.match(msg(7), /configured host variable/); assert.match(msg(8), /bound to loopback/);
   assert.match(msg(9), /0\.0\.0\.0/); assert.match(msg(10), /no explicit bind host|no bind host/);
+  // 0.9.10: listen(sock) and listen(socketPath()) are Unix sockets; listen(socketPort) is still a network bind.
+  assert.match(msg(11), /Unix socket/); assert.match(msg(12), /Unix socket/);
+  assert.doesNotMatch(msg(13), /Unix socket/); assert.match(msg(13), /bind host/);
   assert.ok(Array.isArray(warn));
 });
 

@@ -8,3 +8,6 @@ const c = http.createServer(); c.listen({ port: 3000, host: LOCAL });
 const d = http.createServer(); d.listen({ port: 3001, host: '127.0.0.1' });
 const e = http.createServer(); e.listen({ port: 3002, host: '0.0.0.0' });
 const f = http.createServer(); f.listen({ port: 3003 });
+const sock = socketPath(); const k = http.createServer(); k.listen(sock, () => {});
+const l = http.createServer(); l.listen(socketPath());
+const socketPort = 3000; const m2 = http.createServer(); m2.listen(socketPort);
