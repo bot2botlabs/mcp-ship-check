@@ -1,9 +1,9 @@
 # Status: mcp-ship-check
 
-Last updated: 2026-11-30. Update this file in the same pull request as any change.
+Last updated: 2026-12-08. Update this file in the same pull request as any change.
 
 ## Live now
-- **`main` is 0.9.8.** 126 tests pass. `dist/` is committed and matches a build of the source.
+- **`main` is 0.9.9.** 132 tests pass. `dist/` is committed and matches a build of the source.
 - **Release:** installed from GitHub; not on npm by choice. Merging to `main` is the release (`npx github:bot2botlabs/mcp-ship-check`, and the GitHub Action at `@main`).
 - **Languages read:** JavaScript, TypeScript and Python.
 - **Rule families:** `exec`, `fs`, `upload`, `ssrf`, `code`, `transport`, `readonly`, `authz`. See `README.md` and `CHANGELOG.md`.
@@ -13,7 +13,7 @@ Last updated: 2026-11-30. Update this file in the same pull request as any chang
 - **Backlog, not started:** auth that is only on when configured; more deserialization shapes; skills pushed by a server.
 
 ## Recently landed
-- On branch `build/scanner-noise-fixes`, unreleased · Four false-positive fixes: auth found in an imported module (transport), Python apps only used in-process, pathlib `is_relative_to` guard (fs), list membership on redirect URIs (authz), prose SQL in descriptions (sql). 132 tests pass. Not yet measured on the 759-server calibration set
+- 2026-12-08 · 0.9.9 · Four false-positive fixes: auth found in an imported module (transport), Python apps only used in-process, pathlib `is_relative_to` guard (fs), list membership on redirect URIs (authz), prose SQL in descriptions (sql). On 759 cloned servers: 6,179 risky findings down to 6,126 (53 fewer across 44 servers, none added) · PR #16, measured in this release
 - 2026-11-30 · 0.9.8 · A loopback-only Host/Origin check no longer excuses an all-interfaces bind (JS/TS). No finding changed on 759 cloned servers
 - 2026-11-28 · 0.9.7 · Python transport rules tightened (any `"*"` in `allow_origins`; a 401 counts as auth only next to a credential check). No finding changed on 759 cloned servers · PR #11
 - 2026-11-28 · 0.9.6 · Python transport rules: DNS-rebinding protection switched off, CORS open to every origin · PR #10
