@@ -725,3 +725,33 @@ test('sinks sql: SQL words in description/title/.describe() prose or a keyword l
   const o = await sinks(fixture('sinks-noise-sql'));
   assert.deepEqual(byFile(o, 'sql'), ['query.py:2', 'query.ts:2', 'query.ts:4'], JSON.stringify(o.report.results));
 });
+
+// 0.10.0: triage aids (credential source, tooling paths, the project's own security notes)
+const triage = async (name) => (await sinks(fixture('sinks-triage/' + name))).report.results;
+test('sinks triage: header-else-server-key fallback and a server-held secret are tagged priority: high', async () => {
+  const fb = (await triage('fallback')).filter(r => r.id === 'transport' && r.level === 'warn');
+  assert.ok(fb.length >= 1 && fb.every(r => /else the SERVER's own secret.*priority: high\]$/.test(r.message)), JSON.stringify(fb));
+  const ss = (await triage('server-secret')).filter(r => r.id === 'transport' && r.level === 'warn');
+  assert.ok(ss.length >= 1 && ss.every(r => /the server holds ACME_API_KEY.*priority: high\]$/.test(r.message)), JSON.stringify(ss));
+});
+test('sinks triage: a server where each caller sends their own credential is a note, not a risky finding', async () => {
+  const r = (await triage('per-caller')).filter(r => r.id === 'transport');
+  assert.equal(r.filter(x => x.level === 'warn').length, 0, JSON.stringify(r));
+  assert.ok(r.some(x => x.level === 'ok' && /each caller sends their own/.test(x.message)), JSON.stringify(r));
+});
+test('sinks triage: a shell call in a CLI file is a note; the same call in a tool handler stays risky', async () => {
+  const r = (await triage('tooling')).filter(r => r.id === 'exec');
+  assert.ok(r.some(x => x.level === 'ok' && /release\.ts/.test(x.message) && /tooling path/.test(x.message)), JSON.stringify(r));
+  assert.ok(r.some(x => x.level === 'warn' && /tool\.ts/.test(x.message)), JSON.stringify(r));
+});
+test("sinks triage: the project's own security note is quoted next to a transport finding", async () => {
+  const r = await triage('documented');
+  assert.ok(r.some(x => x.id === 'transport' && x.level === 'warn'), JSON.stringify(r));
+  assert.ok(r.some(x => x.id === 'transport' && x.level === 'ok' && /^SECURITY\.md:3 — the project's own docs say/.test(x.message)), JSON.stringify(r));
+  assert.ok(!(await triage('server-secret')).some(x => /own docs say/.test(x.message)));
+});
+test('sinks triage: a generated serve file that falls back to command-line credentials is tagged priority: high', async () => {
+  const r = (await triage('static-auth')).filter(r => r.id === 'transport' && r.level === 'warn');
+  assert.ok(r.length >= 1 && r.every(x => /static auth is on.*priority: high\]$/.test(x.message)), JSON.stringify(r));
+});
+

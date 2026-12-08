@@ -3,6 +3,52 @@
 All notable changes to `mcp-ship-check` are recorded here. This project aims to
 follow semantic versioning.
 
+## 0.10.0 - 2026-12-08
+Triage aids, from reading every lead of a 2,758-server scan. Nothing new is detected; the
+same findings are ranked and annotated so the ones that matter are read first.
+
+### Added
+- `transport`: **whose credential is at stake.** Every risky transport finding now ends with a
+  tag that says what an anonymous caller would be acting with, and a priority:
+  - `priority: high`: the server holds a secret (an environment variable such as `ACME_API_KEY`,
+    or a credential from its command line or options table) and no per-caller credential is
+    read; or a caller's header is used with a fallback to the server's own secret
+    (`req.headers['x-key'] || process.env.API_KEY`); or a generated serve file falls back to
+    command-line credentials unless `--disable-static-auth` is passed.
+  - `priority: review`: a caller credential is read somewhere in the project and the server
+    also holds a secret; or no credential is seen but the tools reach the local machine or a
+    database.
+  - `priority: low`: no credential is seen and no tool runs commands, touches files or queries
+    a database (the shape of a public-data server).
+  Gate and signing secrets (`MCP_AUTH_TOKEN`, `JWT_SECRET`, `ADMIN_…`) do not count as a
+  server-held credential. The level of the finding does not change with the priority.
+- `transport`: **the project's own security notes.** When a risky transport finding exists, the
+  scan reads `SECURITY.md` and `README.md` at the root and quotes up to three lines that talk
+  about the endpoint being unauthenticated, local-only or for a trusted network. Read them
+  before treating the finding as undisclosed.
+
+### Changed
+- `transport`: a finding in a file that reads **each caller's own credential** from the request
+  (`Authorization`, `x-…-key`), with no server-side fallback and no optional-token gate, and in
+  a project that holds no server secret, is reported as a note instead of a risky finding. This
+  is the hosted, multi-tenant shape.
+- `exec`, `code`, `sql`, `fs`, `upload`, `ssrf`: a risky shape in a **tooling path** (`cli/`,
+  `bin/`, `setup/`, `venv/`, `site-packages/`, `samples/`, `demo/`, `devtools/`, `testdata/`,
+  `infra/`, `migrations/`, and files named `cli`, `setup`, `install`, `upgrade`, `build`,
+  `seed`, or `*.config.*`) is reported as a note, unless the file defines a tool or is imported
+  by a file that does. `tools/` is not a tooling path: servers keep their tool handlers there.
+
+### Measured
+- On the 141 servers of the 2,758-server scan that had a risky transport finding, with every
+  lead already read by hand: 24 are tagged high, 103 review, 12 low, and 2 become notes. All
+  seven servers behind the five confirmed findings are in the high group. **The tags were
+  designed on this set, so this shows they fit it, not how they do on new servers.**
+- On the 759-server calibration set (758 compared): risky findings go from 6,095 to 5,813.
+  280 move to tooling-path notes (185 `sql`, 84 `exec`, 11 `fs`) and 2 `transport` findings
+  become per-caller notes; none is added. Of the seven servers there with a confirmed finding
+  and a risky transport finding, 2 are tagged high and 5 review; none is low. Review is
+  therefore not a skip list: only low is.
+
 ## 0.9.10 - 2026-12-08
 ### Fixed
 Three false positives found while reading the results of a 2,758-server scan.

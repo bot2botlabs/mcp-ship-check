@@ -69,6 +69,53 @@ const isTest = (p: string) => /(^|[\\/])tests?[\\/]|\.test\.|\.spec\.|(^|[\\/])t
  * bound to `0.0.0.0`/`::` via an `os.getenv(..., "0.0.0.0")` default fallback,
  * not just a direct literal.
  */
+// ── 0.10.0: triage aids learned from a 2,758-server scan ────────────────────
+// (1) Tooling paths. A shell call in a build script, CLI, installer, virtualenv or sample is
+// not something an MCP caller can reach. Those shapes are reported as notes, unless the file
+// itself defines a tool or is imported by one.
+const TOOLING_PATH = /(?:^|\/)(?:cli|bin|cicd|ci|setup|venv|\.venv|site-packages|video|demo|demos|samples?|devtools|testdata|testkit|experiments?|tutorials?|__mocks__|mocks?|infra|migrations?|seeds?|plugins?\/raycast)(?:\/)|(?:^|\/)(?:cli|setup|install|postinstall|preinstall|upgrade|self-upgrade|build|seed|register-desktop)(?:[-.][\w-]+)?\.(?:[cm]?[jt]s|py)$|\.config\.[cm]?[jt]s$/i;
+const TOOLING_FAMILIES = new Set(['exec', 'code', 'sql', 'fs', 'upload', 'ssrf']);
+const NO_CRED_TAG = ' [credential: none seen in the source]';
+// Families that touch the machine or a database the server runs next to.
+const LOCAL_REACH = new Set(['exec', 'code', 'fs', 'upload', 'sql', 'readonly']);
+
+// (2) Whose credential? An open HTTP endpoint matters most when every caller acts with a
+// secret the SERVER holds. It matters least when each caller must send their own.
+const SERVER_SECRET = /\bprocess\s*\.\s*env\s*(?:\.\s*|\[\s*['"`])([A-Z][A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CONNECTION_STRING|DATABASE_URL|DB_URL|DSN|CREDENTIALS?)[A-Z0-9_]*)|\b(?:os\s*\.\s*)?(?:environ(?:\s*\.\s*get)?\s*[\[(]|getenv\s*\()\s*['"]([A-Z][A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CONNECTION_STRING|DATABASE_URL|DB_URL|DSN|CREDENTIALS?)[A-Z0-9_]*)['"]/;
+// Names that are about the server's own gate or signing, not a credential spent on the caller's behalf.
+const GATE_SECRET_NAME = /(?:^|_)(?:MCP|HTTP|AUTH|ADMIN|INTERNAL|SESSION|SIGNING|WEBHOOK|JWT|OAUTH|STATS|REGISTER|ORIGIN|CSRF|COOKIE)_|_(?:ENFORCEMENT|PUBLIC_KEY)$|^(?:AUTH|MCP)_/;
+// A credential the operator passes on the command line or in an options table (`--api-key`,
+// `pass: { type: 'string' }`, `add_argument("--token")`), which never shows up as an env read.
+const CLI_SECRET = /(?:\.option\s*\(\s*|add_argument\s*\(\s*|click\s*\.\s*option\s*\(\s*)['"`]-{0,2}([\w-]*(?:pass(?:word)?|token|secret|api-?key|apikey|credential)[\w-]*)['"`]|(?:^|[\s,{])['"`]?((?:[\w-]*[-_])?(?:pass(?:word)?|token|secret|api[-_]?[kK]ey|apikey))['"`]?\s*:\s*\{\s*(?:type|kind|describe|description|alias|brief)\s*:/;
+const GATE_CLI_NAME = /^(?:mcp|http|auth|bearer|admin|session|webhook)[-_]|^secret$/i;
+const CALLER_CRED = /\b(?:req(?:uest)?|ctx|c)\s*\.\s*(?:headers\s*(?:\.\s*(?:authorization|get\s*\(\s*['"`](?:authorization|x-[\w-]*(?:key|token)|api-key)['"`])|\[\s*['"`](?:authorization|x-[\w-]*(?:key|token)|api-key)['"`]\s*\])|(?:header|get)\s*\(\s*['"`](?:authorization|x-[\w-]*(?:key|token)|api-key)['"`]\s*\))|\bheaders\s*(?:\.\s*get(?:list)?\s*\(|\[)\s*b?['"`](?:authorization|x-[\w-]*(?:key|token)|api-key)['"`]/i;
+// header value, then fall back to the server's own secret: `req.headers['x-key'] || process.env.API_KEY`.
+const CRED_FALLBACK = /(?:headers?\b[^\n;]{0,120}?|\b(?:api_?key|apiKey|token|key)\s*)(?:\|\||\?\?|\bor\b)\s*(?:process\s*\.\s*env\s*(?:\.\s*|\[\s*['"`])|os\s*\.\s*(?:environ|getenv))[\w'"`\].(\s]*?(?:KEY|TOKEN|SECRET|PASSWORD)/i;
+
+// (3) What the project already says. Before a transport finding is treated as news, read the
+// project's own security notes: a documented "no authentication, run on a trusted network"
+// is a design choice, not an undisclosed flaw.
+const DOC_WARNING = /\b(?:no(?:\s+built-in)?(?:\s+caller)?\s+auth(?:entication)?|unauthenticated|without\s+auth(?:entication)?|nobody\s+is\s+authenticated|trusted\s+network|do\s+not\s+expose|never\s+expose|not\s+expose\s+(?:it|this)|behind\s+an?\s+(?:authenticating\s+)?(?:reverse\s+)?proxy|localhost[- ]only|local[- ]only)\b/i;
+async function securityDocNotes(dir: string): Promise<Result[]> {
+  const out: Result[] = [];
+  let names: string[] = [];
+  try { names = (await readdir(dir)).filter((n) => /^(?:SECURITY|README)(?:\.[\w-]+)?\.md$/i.test(n)); } catch { return out; }
+  names.sort((a, b) => (/^SECURITY/i.test(a) ? 0 : 1) - (/^SECURITY/i.test(b) ? 0 : 1));
+  for (const name of names) {
+    const text = await readFile(join(dir, name), 'utf8').catch(() => '');
+    if (!text || text.length > MAX_BYTES) continue;
+    const lines = text.split('\n');
+    for (let i = 0; i < lines.length && out.length < 3; i++) {
+      // Only lines that talk about the server's own endpoint, not about an upstream API.
+      if (!DOC_WARNING.test(lines[i]) || !/\b(?:http|endpoint|transport|server|port|sse|mcp|container|network|proxy)\b/i.test(lines[i])) continue;
+      const quote = lines[i].replace(/[*_`>#|]/g, '').replace(/\s+/g, ' ').trim().slice(0, 160);
+      out.push({ id: 'transport', level: 'ok', message: `${name}:${i + 1} — the project's own docs say: "${quote}" — read this before treating a transport finding as undisclosed` });
+    }
+    if (out.length) break;
+  }
+  return out;
+}
+
 export async function sinks(dir = '.', options: SinksOptions = {}) {
   try {
     const strict = !!options.strict;
@@ -102,6 +149,30 @@ export async function sinks(dir = '.', options: SinksOptions = {}) {
       }
     }
     const graph = importGraph(project);
+    // Generated servers (Speakeasy template): a request header wins, else the credential given on the
+    // command line is used for every caller, unless --disable-static-auth is passed.
+    let staticAuthFallback = false;
+    for (const { code } of project.values()) if (/\bresolveHeader\s*\(/.test(code) && /disableStaticAuth|disable-static-auth/.test(code) && /cliFlags?\s*\[/.test(code)) { staticAuthFallback = true; break; }
+    let callerCredInProject = false;
+    for (const { code } of project.values()) if (CALLER_CRED.test(code)) { callerCredInProject = true; break; }
+    // The first secret the server itself reads from its environment (not a gate or signing secret).
+    let serverSecret = '';
+    for (const { code } of project.values()) {
+      for (const m of code.matchAll(new RegExp(SERVER_SECRET.source, 'g'))) {
+        const name = m[1] ?? m[2];
+        if (name && !GATE_SECRET_NAME.test(name)) { serverSecret = name; break; }
+      }
+      if (serverSecret) break;
+    }
+    if (!serverSecret) {
+      for (const { code } of project.values()) {
+        for (const m of code.matchAll(new RegExp(CLI_SECRET.source, 'g'))) {
+          const name = m[1] ?? m[2];
+          if (name && !GATE_CLI_NAME.test(name)) { serverSecret = `a credential from its command line or options (${name})`; break; }
+        }
+        if (serverSecret) break;
+      }
+    }
     const deployText = await collectDeployText(dir);
     for (const f of sources) {
       const entry = project.get(posixRel(f.rel));
@@ -109,10 +180,51 @@ export async function sinks(dir = '.', options: SinksOptions = {}) {
       scanned++;
       const code = entry.code;
       const ctx = fileContext(posixRel(f.rel), project, graph, deployText);
+      const relPosix = posixRel(f.rel);
+      const definesTool = (f.py ? TOOL_FILE_PY : TOOL_FILE_JS).test(code) || toolImports.has(stem(f.rel));
+      const tooling = TOOLING_PATH.test(relPosix) && !definesTool;
+      // A caller credential read in this file, or anywhere in the project (hosted servers usually read it in an auth module).
+      const callerCred = CALLER_CRED.test(code) || callerCredInProject;
+      const fallback = CRED_FALLBACK.test(code);
+      // A header that is only compared with a token the server may not have set is a gate that can be off, not a per-caller credential.
+      const optionalGate = OPTIONAL_AUTH.test(code);
       for (const h of scanFile(code, f.py, f.rel, strict, sdkHostGuard, projectMcpHttp, toolImports.has(stem(f.rel)), ctx)) {
+        const isRisky = h.level === 'error' || h.level === 'warn';
+        if (isRisky && tooling && TOOLING_FAMILIES.has(h.id)) {
+          h.level = 'ok';
+          h.message += ' [tooling path: a build, CLI, install or sample file that defines no tool — reported as a note]';
+        } else if (isRisky && h.id === 'transport') {
+          if (staticAuthFallback) {
+            h.message += ' [credential: a request header, else the credential given on the command line (static auth is on unless --disable-static-auth); a caller who sends none acts with the operator\'s — priority: high]';
+          } else if (fallback) {
+            h.message += ' [credential: the caller\'s header, else the SERVER\'s own secret; a caller who sends none acts with the operator\'s — priority: high]';
+          } else if (callerCred && serverSecret) {
+            h.message += ` [credential: a caller credential is read here, but the server also holds ${serverSecret}; check which one the tools act with — priority: review]`;
+          } else if (CALLER_CRED.test(code) && !optionalGate) {
+            h.level = 'ok';
+            h.message += ' [credential: each caller sends their own and no server-side fallback was found (hosted, multi-tenant shape) — reported as a note; confirm every tool requires it]';
+          } else if (serverSecret) {
+            h.message += ` [credential: the server holds ${serverSecret} and no per-caller credential is read here; every caller may act with the operator's — priority: high]`;
+          } else {
+            h.message += NO_CRED_TAG;
+          }
+        }
         if (h.level === 'error' || h.level === 'warn') risky++; else if (h.level === 'ok') safe++;
         results.push(h);
       }
+    }
+    // Rank, do not hide: an open endpoint with no credential behind it and no tool that touches
+    // the machine is the shape of a public-data server. It stays a finding; the tag says where
+    // to look last.
+    const localReach = results.some((r) => LOCAL_REACH.has(r.id) && r.level !== 'skip');
+    for (const r of results) {
+      if (r.id !== 'transport' || !r.message.endsWith(NO_CRED_TAG)) continue;
+      r.message = r.message.slice(0, -1) + (localReach
+        ? '; its tools reach the local machine or a database — priority: review]'
+        : '; no tool here runs commands, touches files or queries a database (public-data shape) — priority: low]');
+    }
+    if (results.some((r) => r.id === 'transport' && (r.level === 'warn' || r.level === 'error'))) {
+      for (const note of await securityDocNotes(dir)) { results.push(note); safe++; }
     }
     if (scanned === 0) { results.push({ id: 'sinks', level: 'skip', message: 'no runtime JS/TS or Python source found to scan (hosted relay, compiled-only, or non-runtime only?)' }); return finish('sinks', results); }
     results.unshift({
