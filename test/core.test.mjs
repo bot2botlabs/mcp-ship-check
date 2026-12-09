@@ -769,6 +769,12 @@ test("sinks triage: a vendor's own hosted server is tagged review; a README with
   const s2 = (await triage('hosted-and-self-host')).filter(r => r.id === 'transport' && r.level === 'warn');
   assert.ok(s2.length >= 1 && s2.every(r => /priority: high\]$/.test(r.message)), JSON.stringify(s2));
 });
+test('sinks triage: a header the server writes to its own outgoing request is not a caller credential', async () => {
+  const r = (await triage('outgoing-header')).filter(r => r.id === 'transport' && r.level === 'warn');
+  assert.ok(r.length >= 1 && r.every(x => /the server holds ACME_API_KEY and no per-caller credential is read here.*priority: high\]$/.test(x.message)), JSON.stringify(r));
+  const pc = (await triage('per-caller')).filter(r => r.id === 'transport');
+  assert.ok(pc.some(x => /each caller sends their own/.test(x.message)), JSON.stringify(pc));
+});
 test('sinks triage: a secret declared in a settings class counts as a server-held credential', async () => {
   const r = (await triage('settings-secret')).filter(r => r.id === 'transport' && r.level === 'warn');
   assert.ok(r.length >= 1 && r.every(x => /the server holds agent_private_key \(declared in its settings\).*priority: high\]$/.test(x.message)), JSON.stringify(r));
