@@ -726,6 +726,15 @@ test('sinks sql: SQL words in description/title/.describe() prose or a keyword l
   assert.deepEqual(byFile(o, 'sql'), ['query.py:2', 'query.ts:2', 'query.ts:4'], JSON.stringify(o.report.results));
 });
 
+test('sinks authz: comparing a token\'s issuer or type is not a secret comparison; comparing the secret still warns', async () => {
+  const o = await sinks(fixture('sinks-nonsecret-compare'));
+  assert.deepEqual(byFile(o, 'authz'), ['issuer.ts:4', 'issuer.ts:5'], JSON.stringify(o.report.results));
+});
+test('sinks fs: a path passed through a named guard call at the call site is not flagged; a bare or merely resolved path still is', async () => {
+  const o = await sinks(fixture('sinks-fs-wrapped'));
+  assert.deepEqual(byFile(o, 'fs'), ['tool.py:7', 'tool.ts:6', 'tool.ts:7'], JSON.stringify(o.report.results));
+});
+
 // 0.10.0: triage aids (credential source, tooling paths, the project's own security notes)
 const triage = async (name) => (await sinks(fixture('sinks-triage/' + name))).report.results;
 test('sinks triage: header-else-server-key fallback and a server-held secret are tagged priority: high', async () => {

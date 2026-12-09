@@ -1388,6 +1388,11 @@ function scanFile(code, py, rel, strict, sdkHostGuard = false, projectMcpHttp = 
     // no-arg method calls such as .trim() are ignored, not read as an extension.
     const extPinned = (dest) => /\.[A-Za-z0-9]{1,6}['"`]\s*\)*$/.test(dest.trim().replace(/(?:\s*\.\s*[A-Za-z_$][\w$]*\s*\(\s*\))+$/, ''));
     const mimeNear = (idx) => UPLOAD_MIME_CHECK.test(code.slice(Math.max(0, idx - 1500), idx + 300));
+    // The path argument is itself a call to a path guard (`readFile(safePath(x))`), often imported
+    // from a shared module this file-local scan cannot follow. Judged by name only: `safe…Path/File/
+    // Dir/Join`, or validate/sanitize/secure/confine/assert + path/within/inside/allowed/root.
+    // `resolvePath(x)` and `path.join(x)` are not guards.
+    const FS_GUARD_CALL = /^(?:await\s+)?(?:[\w$]+\.)*(?:safe[_A-Z]?\w*?(?:path|file|dir|join)\w*|(?:validate|sanitize|sanitise|secure|confine|assert)[_A-Z]?\w*?(?:path|within|inside|allowed|root)\w*)\s*\(/i;
     for (const m of code.matchAll(fsPat)) {
         const idx = m.index ?? 0;
         if (inStr(idx))
@@ -1417,6 +1422,8 @@ function scanFile(code, py, rel, strict, sdkHostGuard = false, projectMcpHttp = 
         }
         else if (guarded)
             add('fs', 'ok', idx, 'filesystem call with a variable path; a resolve()+containment guard exists in this file (confirm it covers this path)');
+        else if (FS_GUARD_CALL.test(dest.trim()))
+            add('fs', 'ok', idx, 'filesystem call whose path is passed through a guard call at the call site (judged by the guard\'s name; confirm it confines the path)');
         else if (input && !toolInput)
             add('fs', 'ok', idx, 'filesystem call with a path variable in a file that defines no tool handler and does not read the tool arguments (not traced to tool input)');
         else if (input)
@@ -1999,9 +2006,15 @@ function scanFile(code, py, rel, strict, sdkHostGuard = false, projectMcpHttp = 
             const SECRET = "(?:api[_-]?keys?|apikey|client[_-]?secret|secret|auth[_-]?token|bearer[_-]?token|session[_-]?token|access[_-]?token|webhook[_-]?secret|x[_-]?api[_-]?key|\\btoken|signature|hmac|password|passwd)";
             const OTHER = "(?:process\\.env|req|request|ctx|headers|config|env|expected|stored|valid|correct|provided|incoming|actual)";
             const CMP = new RegExp("\\b" + SECRET + "\\w*\\s*(?:===?|!==?)\\s*(?!\\s*(?:undefined|null|''|\"\"|``)\\b)[\\w.$\\[\\]'\"-]*" + OTHER + "|\\b" + OTHER + "[\\w.$\\[\\]'\"-]*\\s*(?:===?|!==?)\\s*" + SECRET, "gi");
+            // `tokenIssuer !== config.issuer`, `tokenType === expected`: the name contains a secret word
+            // but the value is a public attribute of the token, not the secret itself.
+            const NOT_SECRET = /(?:issuer|type|kind|url|uri|endpoint|scheme|prefix|audience|version|status|count|length|ttl|expir\w*)$/i;
             for (const m of code.matchAll(CMP)) {
                 const idx = m.index ?? 0;
                 if (inStr(idx))
+                    continue;
+                const sides = m[0].split(/\s*(?:===?|!==?)\s*/);
+                if (sides.length === 2 && sides.some((side) => /(?:token|secret|key|signature|hmac|password|passwd)/i.test(side) && NOT_SECRET.test(side.replace(/[^\w$]+$/, ''))))
                     continue;
                 add('authz', risky, idx, 'secret/token compared with === / == (not constant-time) \u2014 use crypto.timingSafeEqual / hmac.compare_digest to avoid a timing side-channel');
             }
