@@ -3,6 +3,19 @@
 All notable changes to `mcp-ship-check` are recorded here. This project aims to
 follow semantic versioning.
 
+## 0.10.2 - 2026-12-08
+### Fixed
+- `transport` priority tags: a secret **declared in a settings class or env schema** now counts
+  as a server-held credential: a pydantic `BaseSettings` field such as `agent_private_key: str`,
+  or a zod entry such as `MODEL_API_KEY: z.string()`. Before, only a secret read from the
+  environment by name was seen, so such a server could be tagged `low` ("no credential seen").
+
+### Measured
+Found by reading all 14 `low` leads of a 496-server scan: 13 were public-data servers with no
+secret, and 1 held a wallet key through a settings class. It was not a finding, but the tag
+was wrong; it is now `high`. On the scan the tags were designed on, the high group goes from
+17 to 19 of 141 and all seven confirmed servers stay high.
+
 ## 0.10.1 - 2026-12-08
 ### Changed
 - `transport` priority tags: **a vendor's own hosted server is tagged `review`, not `high`.** When

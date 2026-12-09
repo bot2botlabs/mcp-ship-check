@@ -189,6 +189,18 @@ export async function sinks(dir = '.', options: SinksOptions = {}) {
       }
       if (serverSecret) break;
     }
+    // 0.10.2: a secret declared in a settings class or an env schema instead of read from the
+    // environment by name: pydantic `class Settings(BaseSettings): agent_private_key: str`, or a
+    // zod env schema `MODEL_API_KEY: z.string()`.
+    if (!serverSecret) {
+      for (const { code, py } of project.values()) {
+        const m = py
+          ? (/\bBaseSettings\b/.test(code) ? /^[ \t]+(\w*(?:private_key|api_key|apikey|secret|token|password)\w*)\s*:\s*(?:str|SecretStr|Optional|Annotated)/m.exec(code) : null)
+          : /(?:^|[\s,{])([A-Z][A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)[A-Z0-9_]*)\s*:\s*z\s*\.\s*(?:string|coerce)/.exec(code);
+        const name = m?.[1];
+        if (name && !GATE_SECRET_NAME.test(name.toUpperCase()) && !GATE_CLI_NAME.test(name)) { serverSecret = `${name} (declared in its settings)`; break; }
+      }
+    }
     if (!serverSecret) {
       for (const { code } of project.values()) {
         for (const m of code.matchAll(new RegExp(CLI_SECRET.source, 'g'))) {

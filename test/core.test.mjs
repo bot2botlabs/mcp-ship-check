@@ -760,4 +760,8 @@ test("sinks triage: a vendor's own hosted server is tagged review; a README with
   const s2 = (await triage('hosted-and-self-host')).filter(r => r.id === 'transport' && r.level === 'warn');
   assert.ok(s2.length >= 1 && s2.every(r => /priority: high\]$/.test(r.message)), JSON.stringify(s2));
 });
+test('sinks triage: a secret declared in a settings class counts as a server-held credential', async () => {
+  const r = (await triage('settings-secret')).filter(r => r.id === 'transport' && r.level === 'warn');
+  assert.ok(r.length >= 1 && r.every(x => /the server holds agent_private_key \(declared in its settings\).*priority: high\]$/.test(x.message)), JSON.stringify(r));
+});
 
