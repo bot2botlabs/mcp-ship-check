@@ -3,17 +3,18 @@
 Last updated: 2026-12-08. Update this file in the same pull request as any change.
 
 ## Live now
-- **`main` is 0.10.1.** 138 tests pass. `dist/` is committed and matches a build of the source.
+- **`main` is 0.10.2.** 139 tests pass. `dist/` is committed and matches a build of the source.
 - **Release:** installed from GitHub; not on npm by choice. Merging to `main` is the release (`npx github:bot2botlabs/mcp-ship-check`, and the GitHub Action at `@main`).
 - **Languages read:** JavaScript, TypeScript and Python.
 - **Rule families:** `exec`, `fs`, `upload`, `ssrf`, `code`, `transport`, `readonly`, `authz`. See `README.md` and `CHANGELOG.md`.
 
 ## Open
 - **Other languages (Go, Rust, C#, Java/Kotlin):** not read. A Go pilot of two transport rules was measured outside this repo and was not accurate enough to ship. No Go code is here. Decision pending.
-- **Priority tags, out-of-sample record so far:** one scan of 496 servers; 1 confirmed finding, tagged high; 12 high leads of 70, of which 11 were not findings. One finding is too few to judge the tags. Keep recording per batch.
+- **Priority tags, out-of-sample record so far:** one scan of 496 servers; 1 confirmed finding, tagged high; 12 high leads of 70, of which 11 were not findings. One finding is too few to judge the tags. All 14 `low` leads of that scan were read: none was a finding; one was mis-tagged (fixed in 0.10.2). Keep recording per batch.
 - **Backlog, not started:** auth that is only on when configured; more deserialization shapes; skills pushed by a server.
 
 ## Recently landed
+- 2026-12-08 · 0.10.2 · Priority tags see a secret declared in a pydantic settings class or a zod env schema. Found by reading every `low` lead of one scan: 13 of 14 were rightly low, 1 held a wallet key the scanner had not seen (not a finding)
 - 2026-12-08 · 0.10.1 · Priority tags: a vendor's own hosted server (hosted `https://…/mcp` address in the README, no self-hosting steps) is tagged review instead of high; caller credentials read through a header helper are recognised. High group: 16 down to 12 of 70 on the first scan the tags were not designed on (its one confirmed finding stays high); 24 down to 17 of 141 on the scan they were designed on (all seven confirmed servers stay high). Most vendor-style servers also document self-hosting, so the check moves only a few
 - 2026-12-08 · 0.10.0 · Triage aids: every risky `transport` finding is tagged with whose credential is at stake and a priority (high, review, low); the project's own security notes are quoted; per-caller-credential servers and tooling-path shapes become notes. On the calibration set: 6,095 risky findings down to 5,813, none added. The priority tags were designed on one scan's leads and are not yet tested on new servers
 - 2026-12-08 · 0.9.10 · Three false-positive fixes from a 2,758-server scan: `listen(sock)` on a Unix socket, `yaml.load` on a ruamel.yaml instance, and a project loader named `…Safe…Loader`. No finding changed on the calibration set; the three source servers now scan clean for those shapes
