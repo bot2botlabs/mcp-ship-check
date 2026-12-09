@@ -3,6 +3,21 @@
 All notable changes to `mcp-ship-check` are recorded here. This project aims to
 follow semantic versioning.
 
+## 0.10.3 - 2026-12-08
+### Fixed
+- `authz`: a comparison of a token's **issuer, type, URL, expiry or similar attribute** is no
+  longer reported as a secret compared without constant time (`tokenIssuer !== config.issuer`).
+  Comparing the secret itself still warns.
+- `fs`: a path that is **passed through a guard call at the call site** is no longer reported
+  (`readFile(safePath(args.path))`), also when the guard is imported from another file. The
+  guard is judged by its name only (`safe…Path`, `safe_join`, `assertWithinRoot`,
+  `validatePath` and similar), and the finding says so. `resolvePath(x)` is not a guard.
+
+### Measured
+Both came from reading two widely used servers by hand. On a 759-server calibration set, 2 of
+5,831 risky findings are removed (both `authz`, both a token-version comparison), none is added,
+and the same 336 servers have a risky finding.
+
 ## 0.10.2 - 2026-12-08
 ### Fixed
 - `transport` priority tags: a secret **declared in a settings class or env schema** now counts
