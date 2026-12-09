@@ -3,6 +3,18 @@
 All notable changes to `mcp-ship-check` are recorded here. This project aims to
 follow semantic versioning.
 
+## 0.10.4 - 2026-12-08
+### Fixed
+- `transport` priority tags: **a credential header the server writes to its own outgoing request
+  is no longer read as a caller credential** (`config.headers['Authorization'] = \`Bearer ${token}\``).
+  Before, such a server was tagged `review` ("a caller credential is read here, but the server
+  also holds …") when it reads nothing from the caller; it is now `high`.
+
+### Measured
+Found on a confirmed finding that had been tagged `review`: the first confirmed finding seen
+outside `high`. On a 759-server calibration set 2 servers move from `review` to `high`
+(11 to 13 of 58 tagged), and no risky finding is added or removed.
+
 ## 0.10.3 - 2026-12-08
 ### Fixed
 - `authz`: a comparison of a token's **issuer, type, URL, expiry or similar attribute** is no

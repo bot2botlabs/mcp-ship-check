@@ -90,6 +90,16 @@ const CLI_SECRET = /(?:\.option\s*\(\s*|add_argument\s*\(\s*|click\s*\.\s*option
 const GATE_CLI_NAME = /^(?:mcp|http|auth|bearer|admin|session|webhook)[-_]|^secret$/i;
 const CALLER_CRED = /\b(?:req(?:uest)?|ctx|c)\s*\.\s*(?:headers\s*(?:\.\s*(?:authorization|get\s*\(\s*['"`](?:authorization|x-[\w-]*(?:key|token)|api-key)['"`])|\[\s*['"`](?:authorization|x-[\w-]*(?:key|token)|api-key)['"`]\s*\])|(?:header|get)\s*\(\s*['"`](?:authorization|x-[\w-]*(?:key|token)|api-key)['"`]\s*\))|\bheaders\s*(?:\.\s*get(?:list)?\s*\(|\[)\s*b?['"`](?:authorization|x-[\w-]*(?:key|token)|api-key)['"`]|\b(?:get)?[hH]eader\w*\s*\(\s*(?:req\w*\s*,\s*)?['"`](?:authorization|x-[\w-]*(?:key|token)|api-key)['"`]/i;
 // header value, then fall back to the server's own secret: `req.headers['x-key'] || process.env.API_KEY`.
+// A header that is being WRITTEN is the server's own outgoing credential, not one read from the
+// caller: `config.headers['Authorization'] = \`Bearer ${token}\``. Only a read counts.
+const readsCallerCred = (code: string): boolean => {
+  for (const m of code.matchAll(new RegExp(CALLER_CRED.source, 'gi'))) {
+    const rest = code.slice((m.index ?? 0) + m[0].length, (m.index ?? 0) + m[0].length + 12);
+    if (/^\s*\]?\s*=(?!=)/.test(rest)) continue;
+    return true;
+  }
+  return false;
+};
 const CRED_FALLBACK = /(?:headers?\b[^\n;]{0,120}?|\b(?:api_?key|apiKey|token|key)\s*)(?:\|\||\?\?|\bor\b)\s*(?:process\s*\.\s*env\s*(?:\.\s*|\[\s*['"`])|os\s*\.\s*(?:environ|getenv))[\w'"`\].(\s]*?(?:KEY|TOKEN|SECRET|PASSWORD)/i;
 
 // (3) What the project already says. Before a transport finding is treated as news, read the
@@ -179,7 +189,7 @@ export async function sinks(dir = '.', options: SinksOptions = {}) {
     let staticAuthFallback = false;
     for (const { code } of project.values()) if (/\bresolveHeader\s*\(/.test(code) && /disableStaticAuth|disable-static-auth/.test(code) && /cliFlags?\s*\[/.test(code)) { staticAuthFallback = true; break; }
     let callerCredInProject = false;
-    for (const { code } of project.values()) if (CALLER_CRED.test(code)) { callerCredInProject = true; break; }
+    for (const { code } of project.values()) if (readsCallerCred(code)) { callerCredInProject = true; break; }
     // The first secret the server itself reads from its environment (not a gate or signing secret).
     let serverSecret = '';
     for (const { code } of project.values()) {
@@ -221,7 +231,7 @@ export async function sinks(dir = '.', options: SinksOptions = {}) {
       const definesTool = (f.py ? TOOL_FILE_PY : TOOL_FILE_JS).test(code) || toolImports.has(stem(f.rel));
       const tooling = TOOLING_PATH.test(relPosix) && !definesTool;
       // A caller credential read in this file, or anywhere in the project (hosted servers usually read it in an auth module).
-      const callerCred = CALLER_CRED.test(code) || callerCredInProject;
+      const callerCred = readsCallerCred(code) || callerCredInProject;
       const fallback = CRED_FALLBACK.test(code);
       // A header that is only compared with a token the server may not have set is a gate that can be off, not a per-caller credential.
       const optionalGate = OPTIONAL_AUTH.test(code);
@@ -237,7 +247,7 @@ export async function sinks(dir = '.', options: SinksOptions = {}) {
             h.message += ' [credential: the caller\'s header, else the SERVER\'s own secret; a caller who sends none acts with the operator\'s — priority: high]';
           } else if (callerCred && serverSecret) {
             h.message += ` [credential: a caller credential is read here, but the server also holds ${serverSecret}; check which one the tools act with — priority: review]`;
-          } else if (CALLER_CRED.test(code) && !optionalGate) {
+          } else if (readsCallerCred(code) && !optionalGate) {
             h.level = 'ok';
             h.message += ' [credential: each caller sends their own and no server-side fallback was found (hosted, multi-tenant shape) — reported as a note; confirm every tool requires it]';
           } else if (serverSecret && hostedUrl) {
