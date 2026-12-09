@@ -754,4 +754,10 @@ test('sinks triage: a generated serve file that falls back to command-line crede
   const r = (await triage('static-auth')).filter(r => r.id === 'transport' && r.level === 'warn');
   assert.ok(r.length >= 1 && r.every(x => /static auth is on.*priority: high\]$/.test(x.message)), JSON.stringify(r));
 });
+test("sinks triage: a vendor's own hosted server is tagged review; a README with self-hosting steps keeps it high", async () => {
+  const v = (await triage('vendor-hosted')).filter(r => r.id === 'transport' && r.level === 'warn');
+  assert.ok(v.length >= 1 && v.every(r => /hosted endpoint \(https:\/\/mcp\.acme\.example\.org\/mcp\).*priority: review\]$/.test(r.message)), JSON.stringify(v));
+  const s2 = (await triage('hosted-and-self-host')).filter(r => r.id === 'transport' && r.level === 'warn');
+  assert.ok(s2.length >= 1 && s2.every(r => /priority: high\]$/.test(r.message)), JSON.stringify(s2));
+});
 

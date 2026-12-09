@@ -3,6 +3,28 @@
 All notable changes to `mcp-ship-check` are recorded here. This project aims to
 follow semantic versioning.
 
+## 0.10.1 - 2026-12-08
+### Changed
+- `transport` priority tags: **a vendor's own hosted server is tagged `review`, not `high`.** When
+  the server holds a secret and reads no per-caller credential, but the README gives a hosted
+  `https://…/mcp` address and no steps for running HTTP mode yourself (no `--http` flag,
+  `TRANSPORT=http`, `start:http` script, docker command, "self-host" section, or a Dockerfile
+  that starts it), the tag says so and names the address. `claude mcp add --transport http …`
+  is a client instruction and does not count as a self-hosting step. A README that documents
+  both a hosted address and self-hosting keeps `high`.
+- A caller credential read through a helper (`header('authorization')`,
+  `getHeader(req, 'x-api-key')`) is now recognised.
+
+### Measured
+- First scan the tags were not designed on (496 servers, 70 with a risky transport finding,
+  every high lead read by hand): 0.10.0 tagged 16 high; 0.10.1 tags 12, and the one confirmed
+  finding of that scan stays high.
+- On the scan the tags were designed on (141 servers): the high group goes from 24 to 17, and
+  all seven servers behind its five confirmed findings stay high.
+- Calibration set: two more findings become per-caller notes; nothing is added.
+- **What did not work as hoped:** most servers that looked like "the vendor's own service" also
+  document self-hosting, so this check moves only a few of them. Those need reading.
+
 ## 0.10.0 - 2026-12-08
 Triage aids, from reading every lead of a 2,758-server scan. Nothing new is detected; the
 same findings are ranked and annotated so the ones that matter are read first.

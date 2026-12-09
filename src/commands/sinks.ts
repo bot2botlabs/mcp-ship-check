@@ -88,7 +88,7 @@ const GATE_SECRET_NAME = /(?:^|_)(?:MCP|HTTP|AUTH|ADMIN|INTERNAL|SESSION|SIGNING
 // `pass: { type: 'string' }`, `add_argument("--token")`), which never shows up as an env read.
 const CLI_SECRET = /(?:\.option\s*\(\s*|add_argument\s*\(\s*|click\s*\.\s*option\s*\(\s*)['"`]-{0,2}([\w-]*(?:pass(?:word)?|token|secret|api-?key|apikey|credential)[\w-]*)['"`]|(?:^|[\s,{])['"`]?((?:[\w-]*[-_])?(?:pass(?:word)?|token|secret|api[-_]?[kK]ey|apikey))['"`]?\s*:\s*\{\s*(?:type|kind|describe|description|alias|brief)\s*:/;
 const GATE_CLI_NAME = /^(?:mcp|http|auth|bearer|admin|session|webhook)[-_]|^secret$/i;
-const CALLER_CRED = /\b(?:req(?:uest)?|ctx|c)\s*\.\s*(?:headers\s*(?:\.\s*(?:authorization|get\s*\(\s*['"`](?:authorization|x-[\w-]*(?:key|token)|api-key)['"`])|\[\s*['"`](?:authorization|x-[\w-]*(?:key|token)|api-key)['"`]\s*\])|(?:header|get)\s*\(\s*['"`](?:authorization|x-[\w-]*(?:key|token)|api-key)['"`]\s*\))|\bheaders\s*(?:\.\s*get(?:list)?\s*\(|\[)\s*b?['"`](?:authorization|x-[\w-]*(?:key|token)|api-key)['"`]/i;
+const CALLER_CRED = /\b(?:req(?:uest)?|ctx|c)\s*\.\s*(?:headers\s*(?:\.\s*(?:authorization|get\s*\(\s*['"`](?:authorization|x-[\w-]*(?:key|token)|api-key)['"`])|\[\s*['"`](?:authorization|x-[\w-]*(?:key|token)|api-key)['"`]\s*\])|(?:header|get)\s*\(\s*['"`](?:authorization|x-[\w-]*(?:key|token)|api-key)['"`]\s*\))|\bheaders\s*(?:\.\s*get(?:list)?\s*\(|\[)\s*b?['"`](?:authorization|x-[\w-]*(?:key|token)|api-key)['"`]|\b(?:get)?[hH]eader\w*\s*\(\s*(?:req\w*\s*,\s*)?['"`](?:authorization|x-[\w-]*(?:key|token)|api-key)['"`]/i;
 // header value, then fall back to the server's own secret: `req.headers['x-key'] || process.env.API_KEY`.
 const CRED_FALLBACK = /(?:headers?\b[^\n;]{0,120}?|\b(?:api_?key|apiKey|token|key)\s*)(?:\|\||\?\?|\bor\b)\s*(?:process\s*\.\s*env\s*(?:\.\s*|\[\s*['"`])|os\s*\.\s*(?:environ|getenv))[\w'"`\].(\s]*?(?:KEY|TOKEN|SECRET|PASSWORD)/i;
 
@@ -96,6 +96,30 @@ const CRED_FALLBACK = /(?:headers?\b[^\n;]{0,120}?|\b(?:api_?key|apiKey|token|ke
 // project's own security notes: a documented "no authentication, run on a trusted network"
 // is a design choice, not an undisclosed flaw.
 const DOC_WARNING = /\b(?:no(?:\s+built-in)?(?:\s+caller)?\s+auth(?:entication)?|unauthenticated|without\s+auth(?:entication)?|nobody\s+is\s+authenticated|trusted\s+network|do\s+not\s+expose|never\s+expose|not\s+expose\s+(?:it|this)|behind\s+an?\s+(?:authenticating\s+)?(?:reverse\s+)?proxy|localhost[- ]only|local[- ]only)\b/i;
+// (4) 0.10.1: a vendor's own hosted server. In code it looks like a self-hosted server that holds
+// the operator's key, but the key is the vendor's and serving anonymous callers is the product.
+// The tell is in the docs: a hosted https://…/mcp address, and no steps for running the HTTP
+// mode yourself (no --http flag, TRANSPORT=http, start:http script, docker command or
+// "self-host" section, and no Dockerfile that starts it). `--transport http` alone is not such a
+// step: it is how a CLIENT is pointed at a remote server (`claude mcp add --transport http …`).
+const HOSTED_MCP_URL = /https:\/\/(?!localhost\b|127\.|0\.0\.0\.0|your[-.]|example\.|<)[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\/[\w\-.~%]+)*\/mcp(?=[\s"'`)\]>?#,]|$)/im;
+const SELF_HOST_HTTP = /--http\b|\b(?:MCP_)?TRANSPORT\s*[=:]\s*["']?(?:http|sse|streamable)|\bstart:http\b|\bdocker\s+(?:run|compose)\b|\bdocker-compose\b|\bself[- ]host/i;
+async function vendorHostedUrl(dir: string): Promise<string> {
+  let names: string[] = [];
+  try { names = await readdir(dir); } catch { return ''; }
+  const readme = names.find((n) => /^README(?:\.md)?$/i.test(n));
+  if (!readme) return '';
+  const text = await readFile(join(dir, readme), 'utf8').catch(() => '');
+  if (!text || text.length > MAX_BYTES) return '';
+  const url = HOSTED_MCP_URL.exec(text)?.[0];
+  if (!url || SELF_HOST_HTTP.test(text)) return '';
+  for (const n of names.filter((x) => /^(?:Dockerfile.*|Procfile|docker-compose\.ya?ml|compose\.ya?ml)$/i.test(x))) {
+    const t = await readFile(join(dir, n), 'utf8').catch(() => '');
+    if (/--http\b|TRANSPORT\s*[=:]?\s*["']?(?:http|sse|streamable)|start:http/i.test(t)) return '';
+  }
+  return url;
+}
+
 async function securityDocNotes(dir: string): Promise<Result[]> {
   const out: Result[] = [];
   let names: string[] = [];
@@ -149,6 +173,7 @@ export async function sinks(dir = '.', options: SinksOptions = {}) {
       }
     }
     const graph = importGraph(project);
+    const hostedUrl = await vendorHostedUrl(dir);
     // Generated servers (Speakeasy template): a request header wins, else the credential given on the
     // command line is used for every caller, unless --disable-static-auth is passed.
     let staticAuthFallback = false;
@@ -203,6 +228,8 @@ export async function sinks(dir = '.', options: SinksOptions = {}) {
           } else if (CALLER_CRED.test(code) && !optionalGate) {
             h.level = 'ok';
             h.message += ' [credential: each caller sends their own and no server-side fallback was found (hosted, multi-tenant shape) — reported as a note; confirm every tool requires it]';
+          } else if (serverSecret && hostedUrl) {
+            h.message += ` [credential: the server holds ${serverSecret} and no per-caller credential is read here, but the README points to a hosted endpoint (${hostedUrl}) and gives no steps for running HTTP mode yourself: the shape of the vendor's own service — priority: review]`;
           } else if (serverSecret) {
             h.message += ` [credential: the server holds ${serverSecret} and no per-caller credential is read here; every caller may act with the operator's — priority: high]`;
           } else {
