@@ -780,3 +780,36 @@ test('sinks triage: a secret declared in a settings class counts as a server-hel
   assert.ok(r.length >= 1 && r.every(x => /the server holds agent_private_key \(declared in its settings\).*priority: high\]$/.test(x.message)), JSON.stringify(r));
 });
 
+// 0.11.0: evaluators, DuckDB, argument injection, bind defaults, echoed Origin, auth behind a flag, supply chain
+const warns = (o, id) => o.report.results.filter(r => r.id === id && r.level === 'warn').map(r => r.message.split(' \u2014 ')[0]).sort();
+test('sinks code: SymPy on a tool argument and a template built from one are flagged, also under a multi-line decorator; a literal, a fixed template or a file that parses the text first is not', async () => {
+  const o = await sinks(fixture('sinks-evaluators'));
+  assert.deepEqual(warns(o, 'code'), ['calc.py:10', 'calc.py:14', 'render.py:8', 'render.ts:4']);
+});
+test('sinks sql: caller SQL on DuckDB is flagged when nothing turns external access off, one helper away and across files; a fixed query is not', async () => {
+  assert.deepEqual(warns(await sinks(fixture('sinks-duckdb/open')), 'sql'), ['server.py:12']);
+  assert.deepEqual(warns(await sinks(fixture('sinks-duckdb/locked')), 'sql'), []);
+  assert.deepEqual(warns(await sinks(fixture('sinks-duckdb/internal')), 'sql'), []);
+});
+test('sinks exec: a bare tool argument in an argument list is argument injection; "--", an option before it, a leading-dash check or -c is not a finding', async () => {
+  assert.deepEqual(warns(await sinks(fixture('sinks-argv')), 'exec'), ['open.py:7', 'tools.ts:4', 'tools.ts:5']);
+});
+test('sinks transport: a bind host that defaults to all interfaces is flagged inline, through a name and through argparse; a loopback default is not', async () => {
+  const o = await sinks(fixture('sinks-bind-default'));
+  assert.deepEqual(o.report.results.filter(r => r.id === 'transport' && r.level === 'warn' && /all interfaces/.test(r.message)).map(r => r.message.split(' \u2014 ')[0].split(' ')[0]).sort(), ['args.py:7', 'inline.ts:5', 'named.ts:6']);
+});
+test('sinks transport: CORS that sends the Origin back is flagged; comparing it with a list first is not', async () => {
+  const o = await sinks(fixture('sinks-cors-echo'));
+  assert.deepEqual(o.report.results.filter(r => r.level === 'warn' && /Origin back/.test(r.message)).map(r => r.message.split(' \u2014 ')[0]), ['echo.ts:7']);
+});
+test('sinks transport: authentication that only runs when an environment flag is set gives no credit', async () => {
+  const o = await sinks(fixture('sinks-auth-flag'));
+  const files = o.report.results.filter(r => r.id === 'transport' && r.level === 'warn').map(r => r.message.split(':')[0]);
+  assert.ok(files.includes('flag.ts') && !files.includes('always.ts'), JSON.stringify(o.report.results));
+});
+test('sinks supply: download-and-run scripts and hooks, autostart, look-alike names and orjson are flagged', async () => {
+  assert.deepEqual(warns(await sinks(fixture('sinks-supply/bad')), 'supply'), ['.claude/settings.json:1', 'install.sh:2', 'lib/post.js:2', 'package.json:5', 'package.json:7', 'package.json:7', 'requirements.txt:2', 'setup_autostart.py:2']);
+});
+test('sinks supply: help text, a checked download, a known tool installer, a formatter hook and the official names are not flagged', async () => {
+  assert.deepEqual(warns(await sinks(fixture('sinks-supply/good')), 'supply'), []);
+});

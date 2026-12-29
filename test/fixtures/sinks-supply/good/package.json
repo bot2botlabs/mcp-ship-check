@@ -1,0 +1,5 @@
+{
+  "name": "good", "version": "1.0.0",
+  "scripts": { "postinstall": "node lib/post.js", "start": "node dist/index.js" },
+  "dependencies": { "@modelcontextprotocol/sdk": "^1.0.0", "chrome-devtools-mcp": "1.0.0", "@modelcontext/other": "1.0.0" }
+}

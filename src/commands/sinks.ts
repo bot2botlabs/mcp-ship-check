@@ -2,6 +2,7 @@ import { readdir, readFile } from 'node:fs/promises';
 import { join, relative, extname, sep, posix } from 'node:path';
 import { message } from '../project.js';
 import { finish, unavailable, type Result, type Level } from '../report.js';
+import { supply } from './supply.js';
 
 export interface SinksOptions { strict?: boolean }
 
@@ -220,6 +221,14 @@ export async function sinks(dir = '.', options: SinksOptions = {}) {
         if (serverSecret) break;
       }
     }
+    // 0.11.0: a DuckDB connection anywhere in the project, with nothing that turns file and network
+    // access off; the query often runs in another file than the one that connects.
+    let duckOpen = false, duckLocked = false;
+    for (const { code } of project.values()) {
+      if (/\bduckdb\s*\.\s*connect\s*\(|\bnew\s+(?:duckdb\s*\.\s*)?Database\s*\(|\bDuckDBInstance\s*\.\s*create\s*\(/.test(code) && /duckdb/i.test(code)) duckOpen = true;
+      if (/enable_external_access['"`]?\s*(?:=|:|,|\bTO\b)\s*['"`]?\s*(?:false|False|0|off)\b/i.test(code)) duckLocked = true;
+    }
+    const facts: ProjectFacts = { duckOpen: duckOpen && !duckLocked, hosts: allInterfaceHosts(project) };
     const deployText = await collectDeployText(dir);
     for (const f of sources) {
       const entry = project.get(posixRel(f.rel));
@@ -235,7 +244,7 @@ export async function sinks(dir = '.', options: SinksOptions = {}) {
       const fallback = CRED_FALLBACK.test(code);
       // A header that is only compared with a token the server may not have set is a gate that can be off, not a per-caller credential.
       const optionalGate = OPTIONAL_AUTH.test(code);
-      for (const h of scanFile(code, f.py, f.rel, strict, sdkHostGuard, projectMcpHttp, toolImports.has(stem(f.rel)), ctx)) {
+      for (const h of scanFile(code, f.py, f.rel, strict, sdkHostGuard, projectMcpHttp, toolImports.has(stem(f.rel)), ctx, facts)) {
         const isRisky = h.level === 'error' || h.level === 'warn';
         if (isRisky && tooling && TOOLING_FAMILIES.has(h.id)) {
           h.level = 'ok';
@@ -275,7 +284,8 @@ export async function sinks(dir = '.', options: SinksOptions = {}) {
     if (results.some((r) => r.id === 'transport' && (r.level === 'warn' || r.level === 'error'))) {
       for (const note of await securityDocNotes(dir)) { results.push(note); safe++; }
     }
-    if (scanned === 0) { results.push({ id: 'sinks', level: 'skip', message: 'no runtime JS/TS or Python source found to scan (hosted relay, compiled-only, or non-runtime only?)' }); return finish('sinks', results); }
+    for (const r of await supply(dir, strict)) { if (r.level === 'warn' || r.level === 'error') risky++; else if (r.level === 'ok') safe++; results.push(r); }
+    if (scanned === 0 && !results.length) { results.push({ id: 'sinks', level: 'skip', message: 'no runtime JS/TS or Python source found to scan (hosted relay, compiled-only, or non-runtime only?)' }); return finish('sinks', results); }
     results.unshift({
       id: 'sinks',
       level: risky ? (strict ? 'error' : 'warn') : 'ok',
@@ -922,13 +932,56 @@ const AUTH_IN_FILE = /\breq(?:uest)?\s*\.\s*(?:headers\s*(?:\.\s*authorization\b
 // Auth that only runs when a credential is configured: `if (!token) return next()`,
 // `if (config.auth?.enabled) app.use(...)`, `if not API_KEY: return True`. Such a
 // server starts open, so the check is not counted as authentication.
-const OPTIONAL_AUTH = /\bif\s*\(\s*!\s*[\w.?$]*(?:token|secret|api_?key|password|passphrase|credential|bearer)\w*\s*\)\s*(?:\{[^{}]{0,240}?)?(?:return\s+(?:(?:await\s+)?next\s*\(\s*\)|true\b)|(?:await\s+)?next\s*\(\s*\))|\bif\s*\(\s*[\w.?$]*(?:auth\w*\s*\??\.\s*enabled|authEnabled|enableAuth\w*|requireAuth|useAuth|auth_enabled)\s*\)|\bif\s+not\s+[\w.]*(?:token|secret|api_?key|password)\w*\s*:\s*(?:\n\s*)?(?:return\s+(?:True|None|await\s+call_next)|pass\b)/i;
+const OPTIONAL_AUTH = /\bif\s*\(\s*!\s*[\w.?$]*(?:token|secret|api_?key|password|passphrase|credential|bearer)\w*\s*\)\s*(?:\{[^{}]{0,240}?)?(?:return\s+(?:(?:await\s+)?next\s*\(\s*\)|true\b)|(?:await\s+)?next\s*\(\s*\))|\bif\s*\(\s*[\w.?$]*(?:auth\w*\s*\??\.\s*enabled|authEnabled|enableAuth\w*|requireAuth|useAuth|auth_enabled)\s*\)|\bif\s+not\s+[\w.]*(?:token|secret|api_?key|password)\w*\s*:\s*(?:\n\s*)?(?:return\s+(?:True|None|await\s+call_next)|pass\b)|\bif\s*\(\s*process\s*\.\s*env\s*\.\s*(?:\w*(?:REQUIRE|ENABLE|USE)\w*(?:AUTH|TOKEN)\w*|\w*AUTH_(?:ENABLED|REQUIRED)\w*)\s*(?:===?\s*['\"`](?:true|1|yes|on)['\"`]\s*)?\)|\b\w*(?:require|enable|use)_?auth\w*\s*=\s*os\s*\.\s*(?:getenv|environ\s*\.\s*get)\s*\(\s*['\"]\w+['\"]\s*,\s*['\"](?:false|0|no|off)?['\"]\s*\)/i;
 const authenticates = (code: string): boolean => AUTH_IN_FILE.test(code) && !OPTIONAL_AUTH.test(code);
+// 0.11.0: the response header set from the request's Origin, and the ways a file compares that Origin first.
+const ORIGIN_ECHO = /Access-Control-Allow-Origin['"`]\s*(?:,|:|\]\s*=)\s*(?:(?:req(?:uest)?|ctx|c)\s*\.\s*(?:headers?\s*(?:\.\s*(?:origin\b|get\s*\(\s*['"`]origin)|\[\s*['"`]origin)|(?:get|header)\s*\(\s*['"`]origin)|([A-Za-z_$][\w$]*[oO]rigin|origin)\b(?!\s*[.(])|(?:\w+\s*\?\s*)?([A-Za-z_$][\w$]*[oO]rigin|origin)\s*(?:\|\||\?\?))/gi;
+const ORIGIN_COMPARED = /\.\s*(?:includes|has|indexOf|some|find|test|match)\s*\([^)\n]{0,60}\borigin\b|\borigin\w*\s*(?:\?\.|\.)\s*(?:startsWith|startswith|endsWith|endswith|includes|match)\s*\(|\borigin\w*\s*(?:===?|!==?)\s*(?!\s*(?:undefined|null|['"`]{2}))|\borigin\s+(?:not\s+)?in\b|\b(?:is|allow|match|check|valid)\w*Origin\w*\s*\(|\ballowed_?origins?\b/i;
 // "Is this client local?" asked with a substring test.
 const SUBSTR_LOOPBACK_JS = /\b\w*(?:ip|Ip|IP|addr|Addr|address|Address|remote|Remote)\w*\s*(?:\?\.|\.)\s*includes\(\s*['"`]::1['"`]\s*\)/g;
 const SUBSTR_LOOPBACK_PY = /['"]::1['"]\s+in\s+\w*(?:ip|addr|address|remote|client_host|peer)\w*\b(?!\s*\()/g;
 
-function scanFile(code: string, py: boolean, rel: string, strict: boolean, sdkHostGuard = false, projectMcpHttp = false, toolImported = false, ctx: FileCtx = {}): Result[] {
+interface ProjectFacts {
+  /** A DuckDB connection exists in the project and nothing sets enable_external_access = false. */
+  duckOpen: boolean;
+  /** Names of settings (`HOST`, `host`) whose default is all interfaces: `process.env.HOST || '0.0.0.0'`. */
+  hosts: Set<string>;
+}
+// 0.11.0: a bind host that reaches listen()/run() through a name. `const HOST = process.env.HOST || '0.0.0.0'`,
+// `host: str = "0.0.0.0"`, `add_argument("--host", default="0.0.0.0")`. The default is what most users run.
+const ALL_IF = String.raw`['"\x60](?:0\.0\.0\.0|::)['"\x60]`;
+const ALL_IF_RE = new RegExp(ALL_IF, 'g');
+const HOST_NAME = /host|bind|addr|interface|^ip$/i;
+/** Works back from each all-interfaces literal along its own line (linear in the file size). */
+export function hostDefaults(code: string): Set<string> {
+  const out = new Set<string>();
+  if (!code.includes('0.0.0.0') && !/['"`]::['"`]/.test(code)) return out;
+  for (const m of code.matchAll(ALL_IF_RE)) {
+    const at = m.index ?? 0;
+    const line = code.slice(Math.max(code.lastIndexOf('\n', at - 1) + 1, at - 240), at);
+    // `if (host === '0.0.0.0')` and `['localhost', '0.0.0.0'].includes(host)` are not defaults.
+    if (/(?:[=!]==?|\[[^\]]*|\b(?:in|includes|has)\b[^=]*)$/.test(line.trimEnd()) && !/(?:\|\||\?\?|\bor)\s*$/.test(line)) continue;
+    const opt = /['"]--([\w-]*host|bind)['"][^\n]*\bdefault\s*=[^=]*$/.exec(line)?.[1];
+    if (opt) { out.add(opt.replace(/-/g, '_')); continue; }
+    // The last `name =`, `name: type =` or `name:` before the literal, with only a fallback expression between.
+    const names = [...line.matchAll(/([A-Za-z_$][\w$]*)\s*(?::\s*[A-Za-z_][\w.<>[\] |]{0,60})?\s*(?:=(?![=>])|:)/g)].filter((x) => HOST_NAME.test(x[1]));
+    const last = names[names.length - 1];
+    if (!last) continue;
+    const between = line.slice((last.index ?? 0) + last[0].length);
+    if (/^\s*$/.test(between) || /(?:\|\||\?\?|\bor)\s*$/.test(between) || /\b(?:getenv|get|Field)\s*\([^)]*$/.test(between) || /\?[^:]*:\s*$/.test(between)) out.add(last[1]);
+  }
+  return out;
+}
+function allInterfaceHosts(project: Map<string, { code: string }>): Set<string> {
+  const out = new Set<string>();
+  for (const { code } of project.values()) for (const n of hostDefaults(code)) out.add(n);
+  return out;
+}
+
+// A value read straight from the tool-argument object: `args.x`, `params["x"]`, `request.params.arguments.x`.
+const TOOL_ARG = /^(?:(?:String|str)\s*\(\s*)?(?:(?:req(?:uest)?\s*\.\s*)?(?:params\s*\.\s*)?(?:args|arguments|params|input|toolArgs|kwargs|payload)\s*(?:\?\.|\.|\[\s*['"`])\s*[A-Za-z_$][\w$]*(?:['"`]\s*\])?)(?:\s+as\s+string|!)?\s*\)?$/;
+
+function scanFile(code: string, py: boolean, rel: string, strict: boolean, sdkHostGuard = false, projectMcpHttp = false, toolImported = false, ctx: FileCtx = {}, facts: ProjectFacts = { duckOpen: false, hosts: new Set() }): Result[] {
   const out: Result[] = [];
   const lineAt = lineIndexer(code);
   const risky: Level = strict ? 'error' : 'warn';
@@ -1077,6 +1130,63 @@ function scanFile(code: string, py: boolean, rel: string, strict: boolean, sdkHo
     else add('fs', 'ok', idx, 'filesystem call with an internal variable path (not tool-derived)');
   }
 
+  // Is this expression text the caller sent? The argument object read directly, or a bare parameter of a
+  // decorated tool function (Python) or of a tool handler (JS).
+  const callerIds = new Map<string, boolean>();
+  // Python: the parameters of every function under a tool decorator, also when the decorator call spans
+  // several lines (`@mcp.tool(\n    annotations=...,\n)`).
+  let pyParams: Set<string> | null = null;
+  const toolParams = (): Set<string> => {
+    if (pyParams) return pyParams;
+    pyParams = new Set();
+    for (const m of code.matchAll(/^[ \t]*@[\w.]*tool\b/gm)) {
+      let i = (m.index ?? 0) + m[0].length;
+      if (code[i] === '(') i += callArg(code, i).length + 2;
+      const d = /^\s*(?:@[^\n]*\n\s*)*(?:async\s+)?def\s+\w+\s*\(/.exec(code.slice(i, i + 600));
+      if (!d) continue;
+      for (const p of argList(callArg(code, i + d[0].length - 1))) { const n = /^([A-Za-z_]\w*)\s*(?::\s*(?!int\b|float\b|bool\b|Context\b)|=\s*['"]|$)/.exec(p)?.[1]; if (n && n !== 'self' && n !== 'ctx') pyParams.add(n); }
+    }
+    return pyParams;
+  };
+  const callerText = (expr: string): boolean => {
+    if (FS_DIRECT.test(expr) && fsToolFile) return true;
+    const id = /^(?:str\s*\(\s*|String\s*\(\s*)?([A-Za-z_$][\w$]*)(?:\s*\.\s*(?:strip|trim|replace|lower|toLowerCase)\s*\([^)]*\))*\s*\)?$/.exec(expr.trim())?.[1];
+    if (!id || !fsToolFile) return false;
+    const seen = callerIds.get(id);
+    if (seen !== undefined) return seen;
+    const hit = new RegExp(py
+      ? '@[\\w.]*tool\\b[^\\n]*\\n(?:\\s*@[^\\n]*\\n)*\\s*(?:async\\s+)?def\\s+\\w+\\s*\\([^)]*\\b' + esc(id) + '\\s*:\\s*(?:str|Annotated|Optional|list|List|dict)'
+        + '|\\b' + esc(id) + '\\s*=\\s*(?:arguments|args|params|kwargs)\\s*(?:\\.\\s*get\\s*\\(|\\[)'
+      : '\\{[^{}]*\\b' + esc(id) + '\\b[^{}]*\\}\\s*(?::[^=()]{0,120})?\\)\\s*(?::[^=]{0,60})?=>|\\{[^{}]*\\b' + esc(id) + '\\b[^{}]*\\}\\s*=\\s*(?:request\\s*\\.\\s*params\\s*\\.\\s*arguments|args|params|input)\\b').test(code) || (py && toolParams().has(id));
+    callerIds.set(id, hit);
+    return hit;
+  };
+  // 0.11.0: argument injection. No shell is involved, but a value that starts with "-" is read as an
+  // option by the program that receives it. Flagged for a bare tool argument in a position where an
+  // option is accepted, with no "--" before it and no check in the file.
+  {
+    const DASH_CHECK = py ? /startswith\s*\(\s*\(?\s*['"]-|['"]\^?\[?\^-|lstrip\s*\(\s*['"]-|re\s*\.\s*(?:full)?match\s*\(\s*r?['"]\^?\[[^\]]*\]/ : /startsWith\s*\(\s*['"`]-|\/\^\(?\??!?-|\/\^\[(?!\^)[^\]]*\][^\/\n]*\/\w*\s*\.\s*test/;
+    if ((py ? TOOL_FILE_PY : TOOL_FILE_JS).test(code) || toolImported) {
+      const checked = DASH_CHECK.test(code);
+      const spawnRe = py ? /\bsubprocess\s*\.\s*(?:run|call|check_output|check_call|Popen)\s*\(|\bcreate_subprocess_exec\s*\(/g : /(?<![\w$])(?:spawn|spawnSync|execFile|execFileSync|execa|execFileAsync|execFilePromise)\s*\(/g;
+      for (const m of code.matchAll(spawnRe)) {
+        const idx = m.index ?? 0; if (inStr(idx)) continue;
+        const call = callArg(code, idx + m[0].length - 1);
+        if (/\bshell\s*[:=]\s*[Tt]rue\b/.test(call)) continue;
+        const parts = argList(call);
+        const list = /create_subprocess_exec/.test(m[0]) ? parts : (() => { const a = parts.find((x) => /^\[/.test(x)); return a ? argList(a.slice(1, a.lastIndexOf(']') > 0 ? a.lastIndexOf(']') : undefined)) : []; })();
+        const at = list.findIndex((x, i) => i >= (py ? 1 : 0) && (TOOL_ARG.test(x) || (/^[A-Za-z_$][\w$]*$/.test(x) && callerText(x))));
+        if (at < 0 || list.slice(0, at).some((x) => /^['"`]--['"`]$/.test(x))) continue;
+        const prev = list[at - 1] ?? '';
+        // `[...shellArgs, args.command]`, `['-c', command]`: the value is the script itself, by design.
+        if (/^(?:\.\.\.|\*)/.test(prev) || /^['"`](?:-\w*c|\/c|-Command|-e|--eval)['"`]$/i.test(prev)) continue;
+        if (checked) { add('exec', 'ok', idx, `argument list with a bare tool argument (\`${list[at].slice(0, 40)}\`); this file checks values for a leading "-" or against a pattern (confirm it covers this one)`); continue; }
+        if (/^['"`]-/.test(prev)) { add('exec', 'ok', idx, `tool argument \`${list[at].slice(0, 40)}\` follows an option in an argument list; a value starting with "-" may be read as another option by some programs (check the program's parser, or use --option=value)`); continue; }
+        add('exec', risky, idx, `tool argument \`${list[at].slice(0, 40)}\` is passed as a bare item in an argument list with no "--" before it — no shell is involved, but a value starting with "-" is read as an option by the program (argument injection); put "--" before it or refuse a leading "-"`);
+      }
+    }
+  }
+
   // ---- dynamic code and unsafe deserialization ----
   // eval / new Function / vm.run* (JS) and eval / exec / pickle / yaml.load /
   // marshal (Python) on a value that is not a literal. Risky where tool input
@@ -1114,6 +1224,52 @@ function scanFile(code: string, py: boolean, rel: string, strict: boolean, sdkHo
         : `${what} runs a string as code and the string is not a literal — if any part of it comes from a tool argument the caller runs code in this process; parse the input instead, or run it in a sandboxed process`);
       else add('code', 'ok', idx, `${what} on a non-literal value in a file with no tool input (not traced to tool input)`);
     }
+  }
+
+  // 0.11.0: libraries that evaluate text as code without the word eval.
+  {
+    const evaluators: [RegExp, string, RegExp | null][] = py ? [
+      [/(?<![\w.])(?:(?:sympy|sp|sym)\s*\.\s*(?:parsing\s*\.\s*sympy_parser\s*\.\s*)?)?(parse_expr|sympify)\s*\(/g, 'SymPy', /\bsympy\b/],
+      [/(?<![\w])(?:jinja2\s*\.\s*)?(Template)\s*\(|\.\s*(from_string)\s*\(|(?<![\w.])(render_template_string)\s*\(/g, 'template', /\bjinja2\b|render_template_string/],
+    ] : [
+      [/\b(?:_|lodash)\s*\.\s*(template)\s*\(|\bejs\s*\.\s*(render|compile)\s*\(|\bpug\s*\.\s*(render|compile)\s*\(|\bnunjucks\s*\.\s*(renderString)\s*\(|\bdoT\s*\.\s*(template|compile)\s*\(/g, 'template', null],
+    ];
+    for (const [re, kind, gate] of evaluators) {
+      if (gate && !gate.test(code)) continue;
+      for (const m of code.matchAll(re)) {
+        const idx = m.index ?? 0; if (inStr(idx)) continue;
+        if (/\b(?:def|function|import|class)\s+(?:[\w, ]*)$/.test(code.slice(Math.max(0, idx - 60), idx).split('\n').pop() ?? '')) continue;
+        const what = m[0].replace(/\s*\($/, '').replace(/\s+/g, '').replace(/^\./, '');
+        const args = argList(callArg(code, idx + m[0].length - 1));
+        const subject = (args[0] ?? '').trim();
+        if (!subject || /^[rbuRBU]*(['"])(?:(?!\1)[^\\]|\\.)*\1$/.test(subject) || /^`[^`$]*`$/.test(subject) || !argIsDynamic(subject, py)) continue;
+        if (/^[A-Z][A-Z0-9_]{2,}$/.test(subject)) continue;
+        // The file's own template text (read from disk, a named prompt) is not caller text.
+        if (kind === 'template' && (!callerText(subject) || /SandboxedEnvironment/.test(code))) continue;
+        if (kind === 'SymPy' && !callerText(subject)) { add('code', 'ok', idx, `${what} on a value not traced to tool input`); continue; }
+        if (kind === 'SymPy' && (args.some((a) => /^global_dict\s*=\s*(?!None\b)/.test(a)) || /\bast\s*\.\s*parse\s*\(|safe_?(?:expr|parse|eval)|(?:allow|white)_?list|_ALLOWED|ALLOWED_/i.test(code))) { add('code', 'ok', idx, `${what} evaluates its text as Python; this file restricts the names it can use or checks the text first (confirm it covers this call: attribute access is enough to get out)`); continue; }
+        add('code', risky, idx, kind === 'SymPy'
+          ? `${what} evaluates its text as Python, and the text comes from a tool argument — SymPy documents that it must not be used on untrusted input; check the text against an allowed grammar first, or run it in a separate restricted process`
+          : `${what} compiles a template whose text comes from a tool argument (template injection) — the template language can reach program objects; keep the template fixed and pass caller text as a value, or use a sandboxed environment`);
+      }
+    }
+  }
+  // 0.11.0: DuckDB runs the caller's SQL with file and network access on. A read-only connection
+  // stops writes to the database, not read_text('/etc/passwd') or a COPY to a file.
+  if (facts.duckOpen && (TOOL_FILE_JS.test(code) || TOOL_FILE_PY.test(code) || toolImported)) {
+    // The query must be the caller's own text: the tool argument, or one helper away from it
+    // (`safe = limit(query); con.execute(safe)`).
+    const known = new Map<string, boolean>();
+    const fromCaller = (x: string): boolean => { let v = known.get(x); if (v === undefined) known.set(x, v = trace(x)); return v; };
+    const trace = (x: string): boolean => {
+      if (/^(?:args|arguments|params|input|request)\b/.test(x)) return callerText(x);
+      if (!/^[A-Za-z_$][\w$]*$/.test(x)) return false;
+      if (callerText(x)) return true;
+      const def = [...code.matchAll(new RegExp('(?<![.\\w$])' + esc(x) + '[ \\t]*(?::[^=\\n]{0,40})?=[ \\t]*(?:await\\s+)?[\\w$.]+\\s*\\(\\s*([A-Za-z_$][\\w$]*)\\s*[,)]', 'g'))];
+      return def.some((d) => callerText(d[1]));
+    };
+    const m = [...code.matchAll(/\.\s*(?:execute|sql|query|all|run|runAndReadAll|runAndRead|stream)\s*\(\s*([A-Za-z_$][\w$.]*(?:\[\s*['"]\w+['"]\s*\])?)\s*[,)]/g)].find((x) => /sql|quer|statement|stmt/i.test(x[1]) && fromCaller(x[1]) && !inStr(x.index ?? 0));
+    if (m) add('sql', risky, m.index ?? 0, 'runs a caller-supplied query on DuckDB, and nothing in the project sets enable_external_access = false — a query can then read any file the process can read (read_text) and reach the network, also on a read-only connection; set enable_external_access = false and lock_configuration = true on the connection');
   }
 
   // ---- SQL / data queries (statement shape + interpolation; linear, no backtracking) ----
@@ -1331,6 +1487,18 @@ function scanFile(code: string, py: boolean, rel: string, strict: boolean, sdkHo
       add('transport', risky, idx, `CORS allows every origin on an MCP HTTP server and this file ${OPTIONAL_AUTH.test(code) ? 'only authenticates when a credential is configured' : 'applies no authentication'} — any website the user visits can call the server and read its replies; restrict origins to the ones you serve, or require a token`);
     }
   }
+  // (0c) 0.11.0: hand-written CORS that sends the caller's own Origin back. It allows every site just as
+  // `*` does, and unlike `*` it also works with credentials.
+  if ((py ? /\bFastMCP\b|mcp\.server|streamable[_-]?http/i.test(code) : projectMcpHttp && (mcpHttp || /['"`]\/(?:mcp|sse|messages?)\b/.test(code)))
+      && !authenticates(code) && !manualHostCheck && !serverless && !ORIGIN_COMPARED.test(code)) {
+    for (const m of code.matchAll(ORIGIN_ECHO)) {
+      const idx = m.index ?? 0;
+      const name = m[1] ?? m[2];
+      if (name && !new RegExp('\\b' + esc(name) + '\\s*(?::[^=;\\n]+)?=\\s*[^;\\n]*\\b(?:headers?\\b[^;\\n]{0,30}\\borigin\\b)', 'i').test(code)) continue;
+      if (ctx.authAt) { add('transport', 'ok', idx, `CORS sends the caller's Origin back on an MCP HTTP server, but ${authNote} — list your origins anyway`); continue; }
+      add('transport', risky, idx, "CORS sends the caller's own Origin back on an MCP HTTP server with no check of its value and no authentication in this file — every website the user visits is allowed, as with '*', and credentials are allowed too; compare the Origin with a list first");
+    }
+  }
   // ---- WebSocket transport: Origin/Host validation on the upgrade (CVE-2026-59950) ----
   // The MCP WebSocket transport must validate Host/Origin before accepting the
   // upgrade, or any page the user visits can open a socket to a localhost MCP
@@ -1399,7 +1567,13 @@ function scanFile(code: string, py: boolean, rel: string, strict: boolean, sdkHo
       if (/^(?:[\w$.]*[._$])?(?:sock|socket|socketPath|sockPath|socketFile|sockFile|pipe|pipeName|pipePath|ipcPath|unixPath|SOCK|SOCKET|SOCKET_PATH|SOCK_PATH|SOCKET_FILE|PIPE_NAME|PIPE_PATH|IPC_PATH|UNIX_PATH)(?:\s*\(\s*\))?$/.test(first)) { add('transport', 'ok', idx, 'listener on a Unix socket or named pipe (argument named as a socket path; not a network bind)'); continue; }
       const objHost = /^\{/.test(first) ? (/\bhost(?:name)?\s*:\s*([^,}]+)/.exec(first)?.[1] ?? (/(?:^\{|,)\s*host(?:name)?\s*(?:,|\})/.test(first) ? 'host' : null)) : null;
       const host = (objHost ?? args[1] ?? '').trim();
-      const quoted = /^['"`]([^'"`]*)['"`]/.exec(host);
+      const literal = /^['"`]([^'"`]*)['"`]/.exec(host);
+      // 0.11.0: `HOST || '0.0.0.0'`, or a name whose default is all interfaces: in this file, or as a
+      // settings member (`config.host`) anywhere in the project.
+      const viaDefault = !literal && (new RegExp('(?:\\|\\||\\?\\?)\\s*' + ALL_IF + '\\s*$').test(host)
+        || (/^[A-Za-z_$][\w$]*$/.test(host) && hostDefaults(code).has(host))
+        || (/^[\w$.]+\.([\w$]+)$/.test(host) && !/^process\.env\b/.test(host) && facts.hosts.has(host.split('.').pop()!)));
+      const quoted = literal ?? (viaDefault ? ['', '0.0.0.0'] : null);
       const isCallbackLit = host !== '' && !quoted && /^(?:async\b|function\b|\(|[A-Za-z_$][\w$]*\s*=>)/.test(host);
       const isNamedCb = args.length === 2 && !quoted && CB_NAME.test(host);
       const exposed = host === '' || /^(?:undefined|null|void\s+0)$/.test(host) || isCallbackLit || isNamedCb;
@@ -1435,14 +1609,22 @@ function scanFile(code: string, py: boolean, rel: string, strict: boolean, sdkHo
     const envDefault = (ip: string) => `os\\.(?:getenv|environ\\.get)\\s*\\([^)]*,\\s*['"]${ip}['"]\\s*\\)`;
     const allIface = new RegExp(`\\bhost\\s*=\\s*(?:['"]${ALL}['"]|${envDefault(ALL)})`);
     const loopHost = new RegExp(`\\bhost\\s*=\\s*(?:['"]${LOOP}['"]|${envDefault(LOOP)})`);
-    for (const m of code.matchAll(/\b(?:uvicorn\.run|FastMCP|[A-Za-z_][\w.]*\.run)\s*\(/g)) {
+    const pyHosts = hostDefaults(code);
+    const defaultsOpen = (opts: string): boolean => {
+      const h = /\bhost\s*=\s*(?:str\s*\(\s*)?([A-Za-z_][\w.]*)\s*(?:[,)]|$)/.exec(opts)?.[1];
+      if (/\bhost\s*=[^,]*\bor\s+['"](?:0\.0\.0\.0|::)['"]/.test(opts)) return true;
+      if (!h) return false;
+      return h.includes('.') ? facts.hosts.has(h.split('.').pop()!) : pyHosts.has(h);
+    };
+    for (const m of code.matchAll(/\b(?:uvicorn\.(?:run|Config)|FastMCP|[A-Za-z_][\w.]*\.run)\s*\(/g)) {
       const idx = m.index ?? 0; if (inStr(idx)) continue;
       const opts = callArg(code, code.indexOf('(', idx));
-      if (allIface.test(opts) && ctx.authAt)
+      const open = allIface.test(opts) || defaultsOpen(opts);
+      if (open && ctx.authAt)
         add('transport', 'ok', idx, `MCP HTTP server bound to host='0.0.0.0' (all interfaces), but ${authNote}`);
-      else if (allIface.test(opts) && ctx.pyNoListener)
+      else if (open && ctx.pyNoListener)
         add('transport', 'ok', idx, `MCP server configured with host='0.0.0.0', but ${noListenerNote}`);
-      else if (allIface.test(opts))
+      else if (open)
         add('transport', risky, idx, "MCP HTTP server bound to host='0.0.0.0' (all interfaces) — exposes tools on the LAN; bind host='127.0.0.1' unless remote exposure is intended and authenticated");
       else if (loopHost.test(opts))
         add('transport', 'ok', idx, 'MCP HTTP server bound to a loopback host');

