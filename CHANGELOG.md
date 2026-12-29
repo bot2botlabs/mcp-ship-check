@@ -4,6 +4,10 @@ All notable changes to `mcp-ship-check` are recorded here. This project aims to
 follow semantic versioning.
 
 ## 0.11.0 - 2026-12-29
+**Upgrading with `sinks --strict`:** the new checks can fail a build that passed on 0.10.4. Run `sinks`
+without `--strict` first and read what is new, or stay on 0.10.4 until you have. Without `--strict` the
+new findings are warnings and the command still exits `0`.
+
 ### Added
 - **`supply`**, a new family: files that run or are resolved before the server starts.
   - An install, setup or start script (or a `package.json` lifecycle script) that **downloads a
