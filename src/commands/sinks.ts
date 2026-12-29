@@ -951,12 +951,13 @@ interface ProjectFacts {
 // `host: str = "0.0.0.0"`, `add_argument("--host", default="0.0.0.0")`. The default is what most users run.
 const ALL_IF = String.raw`['"\x60](?:0\.0\.0\.0|::)['"\x60]`;
 const ALL_IF_RE = new RegExp(ALL_IF, 'g');
+const LOOPBACK_RE = /['"\x60](?:127\.0\.0\.1|localhost|::1)['"\x60]/g;
 const HOST_NAME = /host|bind|addr|interface|^ip$/i;
 /** Works back from each all-interfaces literal along its own line (linear in the file size). */
-export function hostDefaults(code: string): Set<string> {
+export function hostDefaults(code: string, literal: RegExp = ALL_IF_RE): Set<string> {
   const out = new Set<string>();
-  if (!code.includes('0.0.0.0') && !/['"`]::['"`]/.test(code)) return out;
-  for (const m of code.matchAll(ALL_IF_RE)) {
+  if (literal === ALL_IF_RE && !code.includes('0.0.0.0') && !/['"`]::['"`]/.test(code)) return out;
+  for (const m of code.matchAll(literal)) {
     const at = m.index ?? 0;
     const line = code.slice(Math.max(code.lastIndexOf('\n', at - 1) + 1, at - 240), at);
     // `if (host === '0.0.0.0')` and `['localhost', '0.0.0.0'].includes(host)` are not defaults.
@@ -971,6 +972,11 @@ export function hostDefaults(code: string): Set<string> {
     if (/^\s*$/.test(between) || /(?:\|\||\?\?|\bor)\s*$/.test(between) || /\b(?:getenv|get|Field)\s*\([^)]*$/.test(between) || /\?[^:]*:\s*$/.test(between)) out.add(last[1]);
   }
   return out;
+}
+/** `args.host`, `settings.http_host`: this file's own default decides; another file's is used only when this one has none. */
+function dottedHostIsOpen(name: string, code: string, project: Set<string>): boolean {
+  if (hostDefaults(code).has(name)) return true;
+  return project.has(name) && !hostDefaults(code, LOOPBACK_RE).has(name);
 }
 function allInterfaceHosts(project: Map<string, { code: string }>): Set<string> {
   const out = new Set<string>();
@@ -1572,7 +1578,7 @@ function scanFile(code: string, py: boolean, rel: string, strict: boolean, sdkHo
       // settings member (`config.host`) anywhere in the project.
       const viaDefault = !literal && (new RegExp('(?:\\|\\||\\?\\?)\\s*' + ALL_IF + '\\s*$').test(host)
         || (/^[A-Za-z_$][\w$]*$/.test(host) && hostDefaults(code).has(host))
-        || (/^[\w$.]+\.([\w$]+)$/.test(host) && !/^process\.env\b/.test(host) && facts.hosts.has(host.split('.').pop()!)));
+        || (/^[\w$.]+\.([\w$]+)$/.test(host) && !/^process\.env\b/.test(host) && dottedHostIsOpen(host.split('.').pop()!, code, facts.hosts)));
       const quoted = literal ?? (viaDefault ? ['', '0.0.0.0'] : null);
       const isCallbackLit = host !== '' && !quoted && /^(?:async\b|function\b|\(|[A-Za-z_$][\w$]*\s*=>)/.test(host);
       const isNamedCb = args.length === 2 && !quoted && CB_NAME.test(host);
@@ -1614,7 +1620,7 @@ function scanFile(code: string, py: boolean, rel: string, strict: boolean, sdkHo
       const h = /\bhost\s*=\s*(?:str\s*\(\s*)?([A-Za-z_][\w.]*)\s*(?:[,)]|$)/.exec(opts)?.[1];
       if (/\bhost\s*=[^,]*\bor\s+['"](?:0\.0\.0\.0|::)['"]/.test(opts)) return true;
       if (!h) return false;
-      return h.includes('.') ? facts.hosts.has(h.split('.').pop()!) : pyHosts.has(h);
+      return h.includes('.') ? dottedHostIsOpen(h.split('.').pop()!, code, facts.hosts) : pyHosts.has(h);
     };
     for (const m of code.matchAll(/\b(?:uvicorn\.(?:run|Config)|FastMCP|[A-Za-z_][\w.]*\.run)\s*\(/g)) {
       const idx = m.index ?? 0; if (inStr(idx)) continue;

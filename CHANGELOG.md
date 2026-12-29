@@ -28,11 +28,12 @@ follow semantic versioning.
   no longer counts as authentication.
 
 ### Measured
-On a 768-server calibration set: 7,158 risky findings become 7,218. 60 are added, none is removed, and
-398 servers are flagged instead of 395. 46 of the 60 are bind defaults and echoed origins. Every added
-finding outside the bind rule was read by hand, and a sample of the bind findings. The scan takes the
-same time as 0.10.4. The look-alike-name, hook and template rules had no hit on the set, so they are
-covered by tests only.
+On a 768-server calibration set: 7,158 risky findings become 7,215. 57 are added, none is removed, and
+398 servers are flagged instead of 395. 43 of the 57 are bind defaults and echoed origins. The other 14
+were read by hand, and so was a sample of the 43. That reading found a false alarm, fixed before release:
+a server's own loopback default now wins over another file's `0.0.0.0`. The scan takes the same time as
+0.10.4. The look-alike-name, agent-hook, `orjson` and template rules had no risky hit on the set, so they
+are covered by tests only.
 
 ## 0.10.4 - 2026-12-08
 ### Fixed

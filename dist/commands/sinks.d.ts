@@ -25,5 +25,5 @@ export interface FileCtx {
 export declare function fileContext(key: string, project: Project, graph: Map<string, string[]>, deployText: string): FileCtx;
 export declare function stripComments(src: string, py: boolean): string;
 /** Works back from each all-interfaces literal along its own line (linear in the file size). */
-export declare function hostDefaults(code: string): Set<string>;
+export declare function hostDefaults(code: string, literal?: RegExp): Set<string>;
 export {};

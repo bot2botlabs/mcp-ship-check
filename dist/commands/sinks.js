@@ -1283,13 +1283,14 @@ const SUBSTR_LOOPBACK_PY = /['"]::1['"]\s+in\s+\w*(?:ip|addr|address|remote|clie
 // `host: str = "0.0.0.0"`, `add_argument("--host", default="0.0.0.0")`. The default is what most users run.
 const ALL_IF = String.raw `['"\x60](?:0\.0\.0\.0|::)['"\x60]`;
 const ALL_IF_RE = new RegExp(ALL_IF, 'g');
+const LOOPBACK_RE = /['"\x60](?:127\.0\.0\.1|localhost|::1)['"\x60]/g;
 const HOST_NAME = /host|bind|addr|interface|^ip$/i;
 /** Works back from each all-interfaces literal along its own line (linear in the file size). */
-export function hostDefaults(code) {
+export function hostDefaults(code, literal = ALL_IF_RE) {
     const out = new Set();
-    if (!code.includes('0.0.0.0') && !/['"`]::['"`]/.test(code))
+    if (literal === ALL_IF_RE && !code.includes('0.0.0.0') && !/['"`]::['"`]/.test(code))
         return out;
-    for (const m of code.matchAll(ALL_IF_RE)) {
+    for (const m of code.matchAll(literal)) {
         const at = m.index ?? 0;
         const line = code.slice(Math.max(code.lastIndexOf('\n', at - 1) + 1, at - 240), at);
         // `if (host === '0.0.0.0')` and `['localhost', '0.0.0.0'].includes(host)` are not defaults.
@@ -1310,6 +1311,12 @@ export function hostDefaults(code) {
             out.add(last[1]);
     }
     return out;
+}
+/** `args.host`, `settings.http_host`: this file's own default decides; another file's is used only when this one has none. */
+function dottedHostIsOpen(name, code, project) {
+    if (hostDefaults(code).has(name))
+        return true;
+    return project.has(name) && !hostDefaults(code, LOOPBACK_RE).has(name);
 }
 function allInterfaceHosts(project) {
     const out = new Set();
@@ -2068,7 +2075,7 @@ function scanFile(code, py, rel, strict, sdkHostGuard = false, projectMcpHttp = 
             // settings member (`config.host`) anywhere in the project.
             const viaDefault = !literal && (new RegExp('(?:\\|\\||\\?\\?)\\s*' + ALL_IF + '\\s*$').test(host)
                 || (/^[A-Za-z_$][\w$]*$/.test(host) && hostDefaults(code).has(host))
-                || (/^[\w$.]+\.([\w$]+)$/.test(host) && !/^process\.env\b/.test(host) && facts.hosts.has(host.split('.').pop())));
+                || (/^[\w$.]+\.([\w$]+)$/.test(host) && !/^process\.env\b/.test(host) && dottedHostIsOpen(host.split('.').pop(), code, facts.hosts)));
             const quoted = literal ?? (viaDefault ? ['', '0.0.0.0'] : null);
             const isCallbackLit = host !== '' && !quoted && /^(?:async\b|function\b|\(|[A-Za-z_$][\w$]*\s*=>)/.test(host);
             const isNamedCb = args.length === 2 && !quoted && CB_NAME.test(host);
@@ -2122,7 +2129,7 @@ function scanFile(code, py, rel, strict, sdkHostGuard = false, projectMcpHttp = 
                 return true;
             if (!h)
                 return false;
-            return h.includes('.') ? facts.hosts.has(h.split('.').pop()) : pyHosts.has(h);
+            return h.includes('.') ? dottedHostIsOpen(h.split('.').pop(), code, facts.hosts) : pyHosts.has(h);
         };
         for (const m of code.matchAll(/\b(?:uvicorn\.(?:run|Config)|FastMCP|[A-Za-z_][\w.]*\.run)\s*\(/g)) {
             const idx = m.index ?? 0;
