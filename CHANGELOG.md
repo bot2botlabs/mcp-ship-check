@@ -3,6 +3,42 @@
 All notable changes to `mcp-ship-check` are recorded here. This project aims to
 follow semantic versioning.
 
+## 0.11.0 - 2026-12-29
+**Upgrading with `sinks --strict`:** the new checks can fail a build that passed on 0.10.4. Run `sinks`
+without `--strict` first and read what is new, or stay on 0.10.4 until you have. Without `--strict` the
+new findings are warnings and the command still exits `0`.
+
+### Added
+- **`supply`**, a new family: files that run or are resolved before the server starts.
+  - An install, setup or start script (or a `package.json` lifecycle script) that **downloads a
+    program and runs it**. A script that checks a hash or signature, or uses the usual address of a
+    common developer tool, is a note. Help text and comments are not read as commands.
+  - A script that **registers itself to start with Windows** (Run key, per-user COM/CLSID).
+  - A **committed agent or editor hook** (`.claude`, `.gemini`, `.cursor`, `.codex`, a VS Code task that
+    runs on folder open) that downloads and runs something, or runs an encoded payload.
+  - A direct dependency on **orjson**, which has critical flaws and no fixed release (checked 2026-12-29).
+  - A dependency **one or two letters off** `@modelcontextprotocol/*` or `chrome-devtools-mcp`.
+- `exec`: **argument injection**. A bare tool argument in an argument list, with no `--` before it and no
+  check for a leading `-`, can be read as an option by the program. A value that follows an option is a note.
+- `code`: SymPy **`parse_expr` / `sympify`** on a tool argument, and a **template whose text** comes from a
+  tool argument (Jinja2, lodash, EJS, Pug, Nunjucks, doT).
+- `sql`: a caller's own query run on **DuckDB** when nothing in the project sets
+  `enable_external_access = false`. A read-only connection does not stop a query from reading files.
+- `transport`: a bind host that is all interfaces **by default** (`HOST || '0.0.0.0'`, a named constant,
+  a parameter default, `--host` in argparse, a settings field), and hand-written CORS that **sends the
+  caller's Origin back** without comparing it.
+### Changed
+- `transport`: authentication that only runs when an environment flag is set (`REQUIRE_AUTH === 'true'`)
+  no longer counts as authentication.
+
+### Measured
+On a 768-server calibration set: 7,158 risky findings become 7,215. 57 are added, none is removed, and
+398 servers are flagged instead of 395. 43 of the 57 are bind defaults and echoed origins. The other 14
+were read by hand, and so was a sample of the 43. That reading found a false alarm, fixed before release:
+a server's own loopback default now wins over another file's `0.0.0.0`. The scan takes the same time as
+0.10.4. The look-alike-name, agent-hook, `orjson` and template rules had no risky hit on the set, so they
+are covered by tests only.
+
 ## 0.10.4 - 2026-12-08
 ### Fixed
 - `transport` priority tags: **a credential header the server writes to its own outgoing request
